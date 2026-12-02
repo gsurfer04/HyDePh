@@ -1170,3 +1170,154 @@ def test_electron_maxstep_config_and_delta_scf_default(tmp_path):
     pw_ovr = str(tmp_path / "pw_ovr.in")
     write_qe_input(at, pw_ovr, cfg_override, calculation="relax", tot_magnetization=2, nspin=2)
     assert "electron_maxstep = 250," in open(pw_ovr).read()
+
+
+def test_slurm_relaxation_updates_es_occupations_from_gs_pw_out(tmp_path):
+    """Verify submit_relaxations_pure_qe.slurm prepares valid initial doublet occupations and refreshes them from GS pw.out."""
+    import json
+    import shutil
+    import subprocess
+    import sys
+    import ase.io
+    from hydeph.qe_runner import QERunner
+
+    ws = str(tmp_path / "ws")
+    pseudo_dir = str(tmp_path / "pseudo")
+    os.makedirs(ws, exist_ok=True)
+    os.makedirs(pseudo_dir, exist_ok=True)
+    (tmp_path / "pseudo" / "N.upf").write_text('<PP_HEADER z_valence="5.0" />\n')
+    (tmp_path / "pseudo" / "C.upf").write_text('<PP_HEADER z_valence="4.0" />\n')
+
+    at = Atoms("NC", positions=[(0.0, 0.0, 0.0), (0.0, 0.0, 1.4)], cell=[10, 10, 10], pbc=True)
+    pristine_xyz = str(tmp_path / "pristine.xyz")
+    ase.io.write(pristine_xyz, at)
+
+    cfg = ToolkitConfig(
+        pristine_cell_path=pristine_xyz,
+        workspace_dir=ws,
+        pseudo_dir=pseudo_dir,
+        pseudopotentials={"N": "N.upf", "C": "C.upf"},
+        slurm_account="cin_staff",
+        spin_multiplicity=2,  # Doublet: nelec=9 -> 5 up, 4 down
+    )
+    qe = QERunner(cfg, pw_exe="pw.x")
+    rel_res = qe.prepare_relaxation_inputs(at)
+
+    es_pw_in = tmp_path / "ws" / "qe_es_relax" / "pw.in"
+    es_txt_init = es_pw_in.read_text()
+    assert "-1.0" not in es_txt_init
+    assert "1.0  1.0  1.0  0.0  1.0" in es_txt_init  # initial 4->5 spin-down guess
+
+    if sys.platform != "win32" and shutil.which("bash"):
+        script_txt = open(rel_res["slurm_script"], "r", encoding="utf-8").read()
+        syntax_chk = subprocess.run(["bash", "-n", rel_res["slurm_script"]], capture_output=True, text=True)
+        assert syntax_chk.returncode == 0, syntax_chk.stderr
+
+        # Emulate converged [1/3] qe_gs_relax/pw.out where lowest transition is in spin UP (5 -> 6, 1.113 eV)
+        (tmp_path / "ws" / "qe_gs_relax" / "pw.out").write_text(
+            """
+     number of electrons       =        9.00 (up:   5.00, down:   4.00)
+     total magnetization       =        1.00 Bohr mag/cell
+
+ ------ SPIN UP ------------
+          k =   0.0000 0.0000 0.0000 (   100 PWs)   bands (ev):
+    1.0000   2.0000   3.0000   4.4255   7.6372   8.7500   8.9305   9.1000
+    9.2000   9.3000   9.4000   9.5000   9.6000   9.7000   9.8000   9.9000
+
+ ------ SPIN DOWN ----------
+          k =   0.0000 0.0000 0.0000 (   100 PWs)   bands (ev):
+    1.0000   2.0000   3.0000   4.5171   8.4161   8.8693   8.9409   9.1000
+    9.2000   9.3000   9.4000   9.5000   9.6000   9.7000   9.8000   9.9000
+
+     highest occupied, lowest unoccupied level (ev):     7.6372    8.4161
+
+ATOMIC_POSITIONS (angstrom)
+  N   0.00000000   0.00000000   0.05000000
+  C   0.00000000   0.00000000   1.39000000
+""",
+            encoding="utf-8",
+        )
+        # Extract block #1b..#2 cleanly from generated SLURM script and execute
+        block_1b = script_txt.split("# 1b. Refresh", 1)[1].split("# 2. Run Excited State", 1)[0]
+        run_1b = f'set -e\nWORKSPACE_DIR="{ws}"\n# 1b. Refresh{block_1b}'
+        res_1b = subprocess.run(["bash"], input=run_1b, capture_output=True, text=True)
+        assert res_1b.returncode == 0, res_1b.stderr
+
+        updated_es_in = es_pw_in.read_text()
+        assert "nbnd = 16," in updated_es_in
+        assert "1.39000000" in updated_es_in
+        spec = json.loads((tmp_path / "ws" / "delta_scf_spec.json").read_text())
+        assert spec["spin_channel"] == 1
+        assert spec["homo_band"] == 5
+        assert spec["lumo_band"] == 6
+        assert spec["nbnd"] == 16
+        assert spec["occupations_up"][4] == 0.0
+        assert spec["occupations_up"][5] == 1.0
+        assert sum(spec["occupations_up"]) == pytest.approx(5.0)
+        assert sum(spec["occupations_down"]) == pytest.approx(4.0)
+
+
+def test_qe_gs_on_es_prefers_pw_out_over_stale_xyz_and_validates_nat(tmp_path):
+    """Verify [3/3] qe_gs_on_es ignores stale relaxed_es.xyz when qe_es_relax/pw.out matches nat."""
+    import subprocess
+    import ase.io
+    from hydeph.qe.runner import QERunner
+
+    pseudo_dir = tmp_path / "pseudo"
+    pseudo_dir.mkdir(parents=True, exist_ok=True)
+    for elem, zval in (("B", "3.0"), ("C", "4.0"), ("N", "5.0")):
+        (pseudo_dir / f"{elem}.upf").write_text(f'<PP_HEADER z_valence="{zval}" />\n')
+
+    ws = tmp_path / "ws"
+    ws.mkdir(parents=True, exist_ok=True)
+    p_file = tmp_path / "pristine.xyz"
+    at = Atoms("B2CN", cell=[4.0, 4.0, 10.0], positions=[[0, 0, 0], [1, 0, 0], [0, 1, 0], [1, 1, 0]], pbc=True)
+    ase.io.write(str(p_file), at)
+
+    cfg = ToolkitConfig(
+        pristine_cell_path=str(p_file),
+        pseudo_dir=str(pseudo_dir),
+        workspace_dir=str(ws),
+        hpc_scheduler="slurm",
+        cluster_profile="leonardo_booster",
+        slurm_account="IscrB_TEST",
+        spin_multiplicity=2,
+        ecutwfc=60.0,
+        ecutrho=240.0,
+    )
+    runner = QERunner(cfg, pw_exe="pw.x")
+    res = runner.prepare_relaxation_inputs(at, calc_dir_base=str(ws), write_slurm_scripts=True)
+
+    with open(res["slurm_script"], "r", encoding="utf-8") as f:
+        slurm_txt = f.read()
+    py_snippet = slurm_txt.split("<<'PYEOF'\n", 1)[1].split("\nPYEOF", 1)[0]
+
+    # Put a stale wrong-nat (2-atom) relaxed_es.xyz alongside converged 4-atom qe_es_relax/pw.out
+    stale_at = Atoms("C2", cell=[4, 4, 10], positions=[[0, 0, 0], [1, 1, 1]], pbc=True)
+    ase.io.write(str(ws / "relaxed_es.xyz"), stale_at, format="extxyz")
+
+    (ws / "qe_es_relax").mkdir(parents=True, exist_ok=True)
+    (ws / "qe_gs_on_es").mkdir(parents=True, exist_ok=True)
+    (ws / "qe_es_relax" / "pw.out").write_text(
+        "Begin final coordinates\n\n"
+        "ATOMIC_POSITIONS (angstrom)\n"
+        "B   0.01000000   0.00000000   0.00000000   0 0 0\n"
+        "B   1.02000000   0.00000000   0.00000000\n"
+        "C   0.00000000   1.03000000   0.00000000\n"
+        "N   1.04000000   1.04000000   0.00000000\n"
+        "End final coordinates\n",
+        encoding="utf-8",
+    )
+
+    proc = subprocess.run(["python3", "-", str(ws)], input=py_snippet, capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stderr
+
+    gs_on_es_in = (ws / "qe_gs_on_es" / "pw.in").read_text(encoding="utf-8")
+    assert "nat = 4," in gs_on_es_in
+    assert "1.04000000" in gs_on_es_in
+    assert "0 0 0" not in gs_on_es_in  # Extra if_pos columns stripped cleanly for SCF
+    # Count coordinate lines between ATOMIC_POSITIONS and K_POINTS
+    pos_section = gs_on_es_in.split("ATOMIC_POSITIONS (angstrom)\n", 1)[1].split("K_POINTS", 1)[0]
+    coord_lines = [ln for ln in pos_section.splitlines() if ln.strip()]
+    assert len(coord_lines) == 4
+

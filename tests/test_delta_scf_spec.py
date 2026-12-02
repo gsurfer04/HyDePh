@@ -283,3 +283,68 @@ def test_extract_and_attach_adiabatic_energetics_reads_calculator_energies(tmp_p
     assert res["erel_gs_eV"] == pytest.approx(0.2)
     assert res["erel_es_eV"] == pytest.approx(0.3)
     assert at_gs.info["e_zpl_exact_eV"] == pytest.approx(1.2)
+
+
+def test_resolve_delta_scf_spec_doublet_without_gs_output(tmp_path):
+    """Verify doublet systems without GS pw.out use n_dw (not n_up) when defaulting to spin-down."""
+    from hydeph.qe_runner import build_delta_scf_occupations
+
+    atoms = Atoms("NC", positions=[[0, 0, 0], [1.4, 0, 0]], cell=[6, 6, 6], pbc=True)
+    n_upf = tmp_path / "N.upf"
+    c_upf = tmp_path / "C.upf"
+    n_upf.write_text('<PP_HEADER z_valence="5.0" />\n', encoding="utf-8")
+    c_upf.write_text('<PP_HEADER z_valence="4.0" />\n', encoding="utf-8")
+
+    cfg = ToolkitConfig(
+        pristine_cell_path="dummy.xyz",
+        foundation_potential_path="dummy.txt",
+        workspace_dir=str(tmp_path),
+        pseudopotentials={"N": str(n_upf), "C": str(c_upf)},
+        tot_charge=0.0,
+        spin_polarized=True,
+        spin_multiplicity=2,  # nelec=9 -> n_up=5, n_dw=4
+    )
+
+    spec = resolve_delta_scf_spec(atoms, cfg, workspace_dir=str(tmp_path))
+    assert spec["nelec"] == 9
+    assert spec["tot_magnetization"] == 1
+    assert spec["spin_channel"] == 2
+    assert spec["homo_band"] == 4
+    assert spec["lumo_band"] == 5
+    assert sum(spec["occupations_up"]) == pytest.approx(5.0)
+    assert sum(spec["occupations_down"]) == pytest.approx(4.0)
+    assert all(0.0 <= x <= 1.0 for x in spec["occupations_up"] + spec["occupations_down"])
+
+    with pytest.raises(ValueError, match="Cannot promote from HOMO band 5 in spin channel 2"):
+        build_delta_scf_occupations(
+            nelec=9, tot_magnetization=1, nbnd=10, homo_band=5, lumo_band=6, spin_channel=2
+        )
+
+
+def test_parse_qe_band_gap_doublet_c2cb_like_prefers_spin_up(tmp_path):
+    """When spin-up transition (5->6) has much smaller gap than spin-down (4->5), select spin-up."""
+    pw_out = tmp_path / "pw_doublet.out"
+    pw_out.write_text(
+        """
+     number of electrons       =        9.00 (up:   5.00, down:   4.00)
+     total magnetization       =        1.00 Bohr mag/cell
+
+ ------ SPIN UP ------------
+          k =   0.0000 0.0000 0.0000 (   100 PWs)   bands (ev):
+    1.0000   2.0000   3.0000   4.4255   7.6372   8.7500   8.9305   9.1000
+
+ ------ SPIN DOWN ----------
+          k =   0.0000 0.0000 0.0000 (   100 PWs)   bands (ev):
+    1.0000   2.0000   3.0000   4.5171   8.4161   8.8693   8.9409   9.1000
+
+     highest occupied, lowest unoccupied level (ev):     7.6372    8.4161
+""",
+        encoding="utf-8",
+    )
+
+    res = parse_qe_band_gap(str(pw_out))
+    assert res is not None
+    assert res["spin_channel"] == 1
+    assert res["homo_band"] == 5
+    assert res["lumo_band"] == 6
+    assert res["gap_eV"] == pytest.approx(1.1128, abs=1e-3)

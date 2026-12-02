@@ -480,8 +480,8 @@ def test_auto_jahn_teller_integration(tmp_path):
         "lumo_degeneracy": 2,
         "nelec": 12,
         "spin_channel": 2,
-        "homo_band": 6,
-        "lumo_band": 7,
+        "homo_band": 5,
+        "lumo_band": 6,
     }
 
     os.makedirs(os.path.join(ws_dir, "qe_gs_relax"), exist_ok=True)

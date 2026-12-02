@@ -24,9 +24,9 @@ See the root [`README.md`](../README.md) for full configuration tables and [`doc
 
 - `config.py`: `ToolkitConfig` dataclass, range verification, and UPF path resolution (`resolve_pseudo_path`).
 - `defect_builder.py`: Vectorized supercell tiling, minimum-image defect detection, and ground/excited-state DFT optimization (`relax` and `vc-relax`).
-- `frame_sampler.py`: 4-phase representative frame generation (Franck-Condon scan, core/whole/hybrid rattling, foundation MD + FPS, anchor frame priority).
+- `frame_sampler.py`: 4-phase representative frame generation (Franck-Condon scan, foundation-energy-screened core/whole/hybrid rattling, foundation MD + FPS, anchor frame priority).
 - `qe_runner.py`: Quantum ESPRESSO runner with fixed occupations, relative `pseudo_dir` resolution, real-time SCF and BFGS step monitoring, variable-cell parsing, and constrained $\Delta\text{SCF}$ occupations.
-- `delta_trainer.py`: Baseline subtraction, mean energy offset subtraction ($\bar{\Delta e}_S$), automated quality control gates, and GPUMD training.
+- `delta_trainer.py`: Baseline subtraction, excited-state orbital-crossing/KS-gap outlier filtering, mean energy offset subtraction ($\bar{\Delta e}_S$), automated quality control gates, and GPUMD training.
 - `calculator.py`: `HybridDefectCalculator` and `PairedDefectCalculator` combining foundation potentials with paired ground- and optical excited-state $\Delta$-NEPs.
 - `system_profile.py`: Property-driven host classification, Alkauskas bulk+core Hessian splicing, and conjugate emission/DFT force routing.
 - `lineshape.py`: Large-supercell phonon embedding, Acoustic Sum Rule projection, $(\hbar\omega)^3$ PL spectra, finite-$T$ DWF, normal mode decomposition, and paired cumulant NVE dynamics.

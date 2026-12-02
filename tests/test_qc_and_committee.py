@@ -428,6 +428,58 @@ def test_filter_es_state_crossing_outliers():
     assert len(filtered) == 11
 
 
+def test_filter_es_state_crossing_outliers_narrow_gap_and_ks_collapse():
+    """Verify KS gap-collapse and scaled Delta E_vert guards catch narrow-gap state crossings."""
+    gs_frames = []
+    es_frames = []
+
+    for i in range(10):
+        g = Atoms("C2", positions=[[0, 0, 0], [1.5, 0, 0]])
+        g.info = {"frame_id": f"md_{i:02d}", "sample_type": "foundation_md_fps", "energy": 0.0}
+        e = Atoms("C2", positions=[[0, 0, 0], [1.5, 0, 0]])
+        e.info = {
+            "frame_id": f"md_{i:02d}",
+            "sample_type": "foundation_md_fps",
+            "energy": 0.87 + 0.04 * ((i % 3) - 1),
+            "hole_electron_gap_eV": 0.89 + 0.04 * ((i % 3) - 1),
+        }
+        gs_frames.append(g)
+        es_frames.append(e)
+
+    # Frame with moderate Delta E_vert drop (within old 0.65 eV limit) AND KS gap collapse
+    g_ks = Atoms("C2", positions=[[0, 0, 0], [1.5, 0, 0]])
+    g_ks.info = {"frame_id": "rattle_ks_collapse", "sample_type": "core_rattle", "energy": 0.0}
+    e_ks = Atoms("C2", positions=[[0, 0, 0], [1.5, 0, 0]])
+    e_ks.info = {
+        "frame_id": "rattle_ks_collapse",
+        "sample_type": "core_rattle",
+        "energy": 0.42,
+        "hole_electron_gap_eV": 0.39,
+    }
+    gs_frames.append(g_ks)
+    es_frames.append(e_ks)
+
+    # Protected Franck-Condon frame even with narrow gap
+    g_fc = Atoms("C2", positions=[[0, 0, 0], [1.5, 0, 0]])
+    g_fc.info = {"frame_id": "fc_01", "sample_type": "franck_condon", "energy": 0.0}
+    e_fc = Atoms("C2", positions=[[0, 0, 0], [1.5, 0, 0]])
+    e_fc.info = {
+        "frame_id": "fc_01",
+        "sample_type": "franck_condon",
+        "energy": 0.40,
+        "hole_electron_gap_eV": 0.32,
+    }
+    gs_frames.append(g_fc)
+    es_frames.append(e_fc)
+
+    filtered, dropped = filter_es_state_crossing_outliers(gs_frames, es_frames)
+    assert dropped == ["rattle_ks_collapse"]
+    kept_ids = [fr.info["frame_id"] for fr in filtered]
+    assert "rattle_ks_collapse" not in kept_ids
+    assert "fc_01" in kept_ids
+    assert len(filtered) == 11
+
+
 def test_qc_fc_path_gate_per_atom_vs_explicit_override(tmp_path):
     """Verify intensive per-atom FC gate scaling vs explicit max_fc_path_error_meV override."""
     # Build 100-atom frames so default intensive gate = max(35.0, 0.5 * 100) = 50.0 meV

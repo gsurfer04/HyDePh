@@ -64,9 +64,9 @@ This creates:
 - `qe_es_relax/pw.in`: Excited-state $\Delta\text{SCF}$ relaxation deck (`occupations = 'from_input'`), including symmetry-breaking Jahn-Teller distortion when `auto_jahn_teller_distortion: true`.
 - `submit_relaxations_pure_qe.slurm`: Standalone SLURM script (defaulting to 1 GPU and 1 hour via `slurm_relax_gpus: 1` and `slurm_relax_time: "01:00:00"` for rapid queue scheduling) that executes:
   1. `[1/3]` Ground-state relaxation (`qe_gs_relax/pw.in`),
-  2. `[2/3]` Excited-state $\Delta\text{SCF}$ relaxation (`qe_es_relax/pw.in`, updating the lowest-energy occupation card from frontier Kohn-Sham eigenvalues if needed), and
+  2. `[2/3]` Excited-state $\Delta\text{SCF}$ relaxation (`qe_es_relax/pw.in`), after step `# 1b` refreshes `OCCUPATIONS`, `nbnd`, coordinates, and `delta_scf_spec.json` from `qe_gs_relax/pw.out`, and
   3. `[3/3]` Conjugate ground-state single-point SCF at the relaxed excited-state geometry $\mathbf{R}_{\mathrm{ES}}$ (`qe_gs_on_es/pw.in`), supplying exact DFT emission forces $\mathbf{F}_{\mathrm{GS}}(\mathbf{R}_{\mathrm{ES}}) - \mathbf{F}_{\mathrm{ES}}(\mathbf{R}_{\mathrm{ES}})$ for the unified Stage 6 workflow.
-- Each step verifies BFGS/SCF convergence in `pw.out` (`_check_qe_relax_converged` / `_check_qe_scf_converged`) and exits non-zero on failure. Step `[3/3]` extracts `ATOMIC_POSITIONS` from `relaxed_es.xyz` or `qe_es_relax/pw.out` using only the Python standard library.
+- Each step verifies BFGS/SCF convergence in `pw.out` (`_check_qe_relax_converged` / `_check_qe_scf_converged`) and exits non-zero on failure. Step `[3/3]` extracts 4-column `ATOMIC_POSITIONS` and `CELL_PARAMETERS` from `qe_es_relax/pw.out` (falling back to `relaxed_es.xyz` only when atom counts match `nat`) using the Python standard library.
 
 Submit on the cluster (from either the project root or `workspace_dir`):
 ```bash
@@ -110,7 +110,7 @@ hydeph config.yaml --from-stage 4
 ```
 
 HyDePh automatically:
-1. Parses converged `pw.out` files from `dft_calculations/` and `dft_calculations_es/` into `labeled_dft_frames.xyz` and `labeled_frames_es.xyz`.
+1. Parses converged `pw.out` files from `dft_calculations/` and `dft_calculations_es/` into `labeled_dft_frames.xyz` and `labeled_frames_es.xyz` (attaching `delta_e_vert_eV` and `hole_electron_gap_eV` for ES outlier filtering).
 2. Extracts adiabatic $E_{\mathrm{ZPL}}$, vertical absorption/emission energies, and Stokes shift.
 3. Trains paired $\Delta$-NEP models (`nep_delta_gs.txt`, `nep_delta_es.txt`) and verifies quality control gates (Stage 4–5).
 4. Runs the unified property-aware Stage 6 spectroscopy engine: sizes the embedded phonon supercell (`phonon_supercell_repeat="auto"`), evaluates bulk+core spliced or full supercell Hessians in parallel, routes exact DFT endpoint forces (`qe_gs_on_es` / `qe_es_relax`), and computes multi-temperature harmonic and `16 × 3,000`-step NVE cumulant anharmonic optical lineshapes.

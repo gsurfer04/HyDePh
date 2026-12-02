@@ -94,6 +94,8 @@ def build_delta_scf_occupations(
     min_homo = homo_band - deg_homo + 1
     if min_homo < 1:
         raise ValueError(f"homo_band={homo_band} and homo_degeneracy={deg_homo} require band index < 1")
+    if lumo_band <= homo_band:
+        raise ValueError(f"lumo_band ({lumo_band}) must be strictly greater than homo_band ({homo_band})")
 
     max_b = max(n_up, n_dw, homo_band, lumo_band + deg_lumo - 1)
     if nbnd < max_b:
@@ -109,25 +111,29 @@ def build_delta_scf_occupations(
     frac_occ = 1.0 / deg_lumo
 
     if spin_channel == 1:
-        for d_idx in range(deg_homo):
-            b_idx = (homo_band - 1) - d_idx
-            if occ_up[b_idx] < frac_hole - 1e-4:
-                logger.warning(f"[!] Warning: HOMO band {b_idx + 1} in spin up has low occupation: {occ_up[b_idx]}")
-            occ_up[b_idx] -= frac_hole
-        for d_idx in range(deg_lumo):
-            b_idx = (lumo_band - 1) + d_idx
-            occ_up[b_idx] += frac_occ
+        target_occ = occ_up
     elif spin_channel == 2:
-        for d_idx in range(deg_homo):
-            b_idx = (homo_band - 1) - d_idx
-            if occ_dw[b_idx] < frac_hole - 1e-4:
-                logger.warning(f"[!] Warning: HOMO band {b_idx + 1} in spin down has low occupation: {occ_dw[b_idx]}")
-            occ_dw[b_idx] -= frac_hole
-        for d_idx in range(deg_lumo):
-            b_idx = (lumo_band - 1) + d_idx
-            occ_dw[b_idx] += frac_occ
+        target_occ = occ_dw
     else:
         raise ValueError(f"Invalid spin_channel: {spin_channel}. Must be 1 (up) or 2 (down).")
+
+    for d_idx in range(deg_homo):
+        b_idx = (homo_band - 1) - d_idx
+        if target_occ[b_idx] < frac_hole - 1e-6:
+            raise ValueError(
+                f"Cannot promote from HOMO band {b_idx + 1} in spin channel {spin_channel}: "
+                f"occupation {target_occ[b_idx]:.4f} < {frac_hole:.4f} (n_up={n_up}, n_dw={n_dw})."
+            )
+        target_occ[b_idx] -= frac_hole
+
+    for d_idx in range(deg_lumo):
+        b_idx = (lumo_band - 1) + d_idx
+        if target_occ[b_idx] + frac_occ > 1.0 + 1e-6:
+            raise ValueError(
+                f"Cannot promote into LUMO band {b_idx + 1} in spin channel {spin_channel}: "
+                f"occupation would exceed 1.0 ({target_occ[b_idx] + frac_occ:.4f})."
+            )
+        target_occ[b_idx] += frac_occ
 
     return occ_up, occ_dw
 
@@ -594,6 +600,7 @@ def check_pw_in_matches_atoms(
     atoms: Atoms,
     config: Optional[ToolkitConfig] = None,
     tol: float = 1e-3,
+    constrained_occupations: Optional[Tuple[List[float], List[float]]] = None,
 ) -> bool:
     """Verifies that atomic positions, cell, species, and configuration parameters in existing `pw.in` match `atoms` within `tol`.
     
@@ -785,6 +792,17 @@ def check_pw_in_matches_atoms(
                             return False
                     else:
                         return False
+
+        if constrained_occupations is not None:
+            m_occ_blk = re.search(r"^\s*OCCUPATIONS\s*\n(.*?)(?:\Z|^\s*[A-Z_]{3,})", text, re.MULTILINE | re.DOTALL)
+            if not m_occ_blk:
+                return False
+            parsed_occs = [float(x) for x in m_occ_blk.group(1).split()]
+            expected_occs = [float(x) for spin_list in constrained_occupations for x in spin_list]
+            if len(parsed_occs) != len(expected_occs):
+                return False
+            if any(abs(a - b) > 1e-3 for a, b in zip(parsed_occs, expected_occs)):
+                return False
 
         return True
     except Exception:

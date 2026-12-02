@@ -16,7 +16,6 @@ from ase import Atoms
 
 from ..config import (
     ToolkitConfig,
-    inspect_upf_metadata,
     resolve_pseudo_path,
 )
 from .io import (
@@ -425,6 +424,41 @@ class QERunner:
         }
         return entry, next_cand_idx
 
+    def _populate_es_frame_metadata(
+        self,
+        at_lab: Atoms,
+        src_fr: Atoms,
+        calc_dir: str,
+        gs_energy_by_id: Optional[Dict[str, float]] = None,
+    ) -> None:
+        """Attaches standard ES labels, vertical excitation energy, and KS gap to an ES Atoms frame."""
+        at_lab.info["electronic_state"] = "excited"
+        at_lab.info["sample_type"] = src_fr.info.get("sample_type", "franck_condon")
+        at_lab.info["qe_status"] = "converged"
+        for key in ("lambda", "candidate_index", "frame_id", "label"):
+            if key in src_fr.info:
+                at_lab.info[key] = src_fr.info[key]
+
+        gs_energy = src_fr.info.get("energy")
+        if gs_energy is None and gs_energy_by_id is not None:
+            fid = at_lab.info.get("frame_id") or at_lab.info.get("label")
+            if fid is not None:
+                gs_energy = gs_energy_by_id.get(str(fid))
+        if gs_energy is not None and "energy" in at_lab.info:
+            at_lab.info["delta_e_vert_eV"] = float(at_lab.info["energy"]) - float(gs_energy)
+
+        pw_out_es = os.path.join(calc_dir, "pw.out")
+        if os.path.isfile(pw_out_es):
+            try:
+                gap_res = parse_qe_band_gap(
+                    pw_out_es,
+                    target_spin_channel=getattr(self.config, "delta_scf_spin_channel", None),
+                )
+                if gap_res and gap_res.get("gap_eV") is not None:
+                    at_lab.info["hole_electron_gap_eV"] = float(gap_res["gap_eV"])
+            except Exception:
+                pass
+
     def label_fc_excited_state(
         self,
         fc_frames: List[Atoms],
@@ -507,7 +541,12 @@ class QERunner:
                             if (
                                 "JOB DONE." in content
                                 and "convergence NOT achieved" not in content
-                                and check_pw_in_matches_atoms(pw_in, fr, config=self.config)
+                                and check_pw_in_matches_atoms(
+                                    pw_in,
+                                    fr,
+                                    config=self.config,
+                                    constrained_occupations=constrained_occupations,
+                                )
                             ):
                                 e_ev, f_ev_a = parse_qe_output(pw_out)
                                 if e_ev is not None and f_ev_a is not None and len(f_ev_a) == len(fr):
@@ -537,30 +576,7 @@ class QERunner:
             logger.info(f"    [i] All {len(frames)} ES candidate frames are already converged!")
 
         def _enrich_es_frame(at_lab: Atoms, src_fr: Atoms, calc_dir: str):
-            at_lab.info["electronic_state"] = "excited"
-            at_lab.info["sample_type"] = src_fr.info.get("sample_type", "franck_condon")
-            at_lab.info["qe_status"] = "converged"
-            if "lambda" in src_fr.info:
-                at_lab.info["lambda"] = src_fr.info["lambda"]
-            if "candidate_index" in src_fr.info:
-                at_lab.info["candidate_index"] = src_fr.info["candidate_index"]
-            if "frame_id" in src_fr.info:
-                at_lab.info["frame_id"] = src_fr.info["frame_id"]
-
-            # Vertical excitation energy Delta E_vert(R) = E_ES(R) - E_GS(R)
-            if "energy" in src_fr.info and "energy" in at_lab.info:
-                delta_e = float(at_lab.info["energy"]) - float(src_fr.info["energy"])
-                at_lab.info["delta_e_vert_eV"] = delta_e
-
-            # Parse hole/electron Kohn-Sham gap from ES pw.out
-            pw_out_es = os.path.join(calc_dir, "pw.out")
-            if os.path.isfile(pw_out_es):
-                try:
-                    gap_res = parse_qe_band_gap(pw_out_es, target_spin_channel=getattr(self.config, "delta_scf_spin_channel", None))
-                    if gap_res and gap_res.get("gap_eV") is not None:
-                        at_lab.info["hole_electron_gap_eV"] = float(gap_res["gap_eV"])
-                except Exception:
-                    pass
+            self._populate_es_frame_metadata(at_lab, src_fr, calc_dir)
 
         labeled_dict = {}
         for e in completed:
@@ -1093,6 +1109,11 @@ class QERunner:
             occ_dw = spec["occupations_down"]
             tot_mag = spec["tot_magnetization"]
             start_es = init_es if init_es is not None else defect_sc
+            preserve_es_pos = bool(
+                init_es is not None
+                and len(init_es) == len(defect_sc)
+                and np.max(np.abs(init_es.positions - defect_sc.positions)) > 1e-5
+            )
             write_qe_input(
                 start_es,
                 es_pw_in,
@@ -1105,6 +1126,8 @@ class QERunner:
             )
             es_prepared = True
             logger.info(f"[+] Prepared Excited-State Delta-SCF relaxation input: {es_pw_in}")
+        else:
+            preserve_es_pos = False
 
         slurm_path = None
         if write_slurm_scripts:
@@ -1133,6 +1156,233 @@ class QERunner:
                 or "01:00:00"
             )
             module_block = format_slurm_module_lines(mods)
+
+            exp_spin = getattr(self.config, "delta_scf_spin_channel", None)
+            exp_homo = getattr(self.config, "delta_scf_homo_band", None)
+            exp_lumo = getattr(self.config, "delta_scf_lumo_band", None)
+            exp_hdeg = getattr(self.config, "delta_scf_homo_degeneracy", None)
+            exp_ldeg = getattr(self.config, "delta_scf_lumo_degeneracy", None)
+            es_env_lines = "\n".join([
+                f"export HYDEPH_EXP_SPIN={'' if exp_spin is None else int(exp_spin)}",
+                f"export HYDEPH_EXP_HOMO={'' if exp_homo is None else int(exp_homo)}",
+                f"export HYDEPH_EXP_LUMO={'' if exp_lumo is None else int(exp_lumo)}",
+                f"export HYDEPH_EXP_HDEG={'' if exp_hdeg is None else int(exp_hdeg)}",
+                f"export HYDEPH_EXP_LDEG={'' if exp_ldeg is None else int(exp_ldeg)}",
+                f"export HYDEPH_PRESERVE_ES_POS={'1' if preserve_es_pos else '0'}",
+            ])
+            update_es_py = r'''import json
+import os
+import re
+import sys
+
+ws_dir = sys.argv[1]
+gs_out = os.path.join(ws_dir, "qe_gs_relax", "pw.out")
+es_in = os.path.join(ws_dir, "qe_es_relax", "pw.in")
+spec_path = os.path.join(ws_dir, "delta_scf_spec.json")
+
+with open(gs_out, "r", encoding="utf-8", errors="replace") as f:
+    gs_txt = f.read()
+with open(es_in, "r", encoding="utf-8", errors="replace") as f:
+    es_txt = f.read()
+
+if not re.search(r"occupations\s*=\s*['\"]from_input['\"]", es_txt, re.IGNORECASE):
+    sys.exit(0)
+
+def _opt_int(name):
+    v = os.environ.get(name, "").strip()
+    return int(v) if v else None
+
+exp_spin = _opt_int("HYDEPH_EXP_SPIN")
+exp_homo = _opt_int("HYDEPH_EXP_HOMO")
+exp_lumo = _opt_int("HYDEPH_EXP_LUMO")
+exp_hdeg = _opt_int("HYDEPH_EXP_HDEG")
+exp_ldeg = _opt_int("HYDEPH_EXP_LDEG")
+preserve_pos = os.environ.get("HYDEPH_PRESERVE_ES_POS", "0").strip() == "1"
+
+nelec_m = re.findall(
+    r"number of electrons\s*=\s*([\d\.]+)\s*(?:\(up:\s*([\d\.]+),\s*down:\s*([\d\.]+)\))?",
+    gs_txt,
+    re.IGNORECASE,
+)
+if not nelec_m:
+    raise SystemExit(f"[!] ERROR: Could not parse number of electrons from {gs_out}")
+nelec = int(round(float(nelec_m[-1][0])))
+mag_m = re.findall(r"total magnetization\s*=\s*([-\d\.]+)", gs_txt, re.IGNORECASE)
+in_mag_m = re.search(r"tot_magnetization\s*=\s*([-\d]+)", es_txt, re.IGNORECASE)
+tot_mag = int(round(float(mag_m[-1]))) if mag_m else (int(in_mag_m.group(1)) if in_mag_m else 0)
+if nelec_m[-1][1] and nelec_m[-1][2]:
+    n_up = int(round(float(nelec_m[-1][1])))
+    n_dw = int(round(float(nelec_m[-1][2])))
+else:
+    n_up = (nelec + tot_mag) // 2
+    n_dw = (nelec - tot_mag) // 2
+
+sp_up_m = re.findall(
+    r"------ SPIN UP ------------.*?bands \(ev\):\s*(.*?)\n\s*------ SPIN DOWN",
+    gs_txt,
+    re.DOTALL,
+)
+sp_dw_m = re.findall(
+    r"------ SPIN DOWN ----------.*?bands \(ev\):\s*(.*?)\n\s*(?:highest occupied|the spin|!|total energy|Forces|End of|convergence)",
+    gs_txt,
+    re.DOTALL,
+)
+fermi_sp = re.findall(
+    r"the spin up/dw Fermi energies are\s+([-\d\.]+)\s+([-\d\.]+)\s+ev",
+    gs_txt,
+    re.IGNORECASE,
+)
+
+spin_chan = exp_spin
+homo_b = exp_homo
+lumo_b = exp_lumo
+homo_deg = exp_hdeg or 1
+lumo_deg = exp_ldeg or 1
+nbnd_gs = 0
+
+if sp_up_m and sp_dw_m:
+    u_bands = [float(x) for x in sp_up_m[-1].split()]
+    d_bands = [float(x) for x in sp_dw_m[-1].split()]
+    nbnd_gs = max(len(u_bands), len(d_bands))
+    ef_u = float(fermi_sp[-1][0]) if fermi_sp else None
+    ef_d = float(fermi_sp[-1][1]) if fermi_sp else None
+
+    def _chan_info(bands, ef, n_occ):
+        if ef is not None:
+            occ = [b for b in bands if b <= ef + 1e-3]
+            unocc = [b for b in bands if b > ef + 1e-3]
+            if occ and unocc:
+                return len(occ), len(occ) + 1, occ[-1], unocc[0], unocc[0] - occ[-1]
+        if 0 < n_occ < len(bands):
+            return n_occ, n_occ + 1, bands[n_occ - 1], bands[n_occ], bands[n_occ] - bands[n_occ - 1]
+        return None, None, None, None, None
+
+    hbu, lbu, hu, lu, gap_u = _chan_info(u_bands, ef_u, n_up)
+    hbd, lbd, hd, ld, gap_d = _chan_info(d_bands, ef_d, n_dw)
+
+    def _deg(bands, hb, lb):
+        dl, dh = 1, 1
+        if bands and lb is not None and lb <= len(bands):
+            le = bands[lb - 1]
+            while (lb - 1 + dl) < len(bands) and abs(bands[lb - 1 + dl] - le) < 0.005:
+                dl += 1
+        if bands and hb is not None and 1 <= hb <= len(bands):
+            he = bands[hb - 1]
+            while (hb - dh) >= 1 and abs(bands[hb - dh - 1] - he) < 0.005:
+                dh += 1
+        return dh, dl
+
+    dhu, dlu = _deg(u_bands, hbu, lbu)
+    dhd, dld = _deg(d_bands, hbd, lbd)
+
+    if spin_chan is None:
+        if gap_d is not None and gap_u is not None:
+            down_ingap = 0.05 < gap_d and ld is not None and lu is not None and ld <= lu - 0.15 and gap_d <= gap_u + 0.50
+            up_ingap = 0.05 < gap_u and lu is not None and ld is not None and lu <= ld - 0.15 and gap_u <= gap_d + 0.50
+            if down_ingap:
+                spin_chan = 2
+            elif up_ingap:
+                spin_chan = 1
+            elif 0.05 < gap_d and (gap_u <= 0.05 or gap_d < gap_u):
+                spin_chan = 2
+            else:
+                spin_chan = 1
+        elif gap_d is not None:
+            spin_chan = 2
+        elif gap_u is not None:
+            spin_chan = 1
+
+    if spin_chan == 1 and hbu is not None and lbu is not None:
+        homo_b = homo_b or hbu
+        lumo_b = lumo_b or lbu
+        homo_deg = exp_hdeg or dhu
+        lumo_deg = exp_ldeg or dlu
+    elif spin_chan == 2 and hbd is not None and lbd is not None:
+        homo_b = homo_b or hbd
+        lumo_b = lumo_b or lbd
+        homo_deg = exp_hdeg or dhd
+        lumo_deg = exp_ldeg or dld
+
+if spin_chan is None:
+    spin_chan = 2 if n_dw >= 1 else 1
+n_chan = n_up if spin_chan == 1 else n_dw
+homo_b = homo_b or n_chan
+lumo_b = lumo_b or (n_chan + 1)
+
+m_nbnd = re.search(r"nbnd\s*=\s*(\d+)", es_txt, re.IGNORECASE)
+in_nbnd = int(m_nbnd.group(1)) if m_nbnd else 0
+nbnd = max(in_nbnd, nbnd_gs, n_up, n_dw, homo_b + 1, lumo_b + lumo_deg - 1)
+
+occ_up = [1.0] * n_up + [0.0] * (nbnd - n_up)
+occ_dw = [1.0] * n_dw + [0.0] * (nbnd - n_dw)
+target = occ_up if spin_chan == 1 else occ_dw
+frac_h = 1.0 / homo_deg
+frac_l = 1.0 / lumo_deg
+for d_i in range(homo_deg):
+    bi = (homo_b - 1) - d_i
+    if bi < 0 or target[bi] < frac_h - 1e-6:
+        raise SystemExit(f"[!] ERROR: Invalid HOMO occupation at band {bi + 1} spin {spin_chan}: {target[bi] if bi >= 0 else 'oob'}")
+    target[bi] -= frac_h
+for d_i in range(lumo_deg):
+    bi = (lumo_b - 1) + d_i
+    if target[bi] + frac_l > 1.0 + 1e-6:
+        raise SystemExit(f"[!] ERROR: Invalid LUMO occupation at band {bi + 1} spin {spin_chan}: {target[bi]}")
+    target[bi] += frac_l
+
+occ_lines = ["OCCUPATIONS"]
+for sp_occs in (occ_up, occ_dw):
+    fmt = [f"{x:.4f}" if abs(x - round(x)) > 1e-4 else f"{x:.1f}" for x in sp_occs]
+    for cs in range(0, len(fmt), 10):
+        occ_lines.append("  " + "  ".join(fmt[cs:cs + 10]))
+occ_block = "\n".join(occ_lines) + "\n"
+
+if m_nbnd:
+    es_txt = re.sub(r"(nbnd\s*=\s*)\d+", rf"\g<1>{nbnd}", es_txt, count=1, flags=re.IGNORECASE)
+if re.search(r"^\s*OCCUPATIONS\b", es_txt, re.MULTILINE):
+    es_txt = re.sub(r"^\s*OCCUPATIONS\b.*\Z", occ_block, es_txt, flags=re.MULTILINE | re.DOTALL)
+else:
+    es_txt = es_txt.rstrip() + "\n\n" + occ_block
+
+if not preserve_pos:
+    pos_blocks = re.findall(
+        r"(ATOMIC_POSITIONS\s*\([^)]+\)\s*\n(?:\s*[A-Za-z]+\s+[-\d.Ee+]+\s+[-\d.Ee+]+\s+[-\d.Ee+]+[^\n]*\n)+)",
+        gs_txt,
+    )
+    if pos_blocks:
+        pos_blk = pos_blocks[-1].strip()
+        es_txt = re.sub(r"ATOMIC_POSITIONS.*?(?=K_POINTS|\Z)", pos_blk + "\n\n", es_txt, flags=re.S)
+    cell_blocks = re.findall(
+        r"(CELL_PARAMETERS\s*\([^)]+\)\s*\n(?:\s*[-\d.Ee+]+\s+[-\d.Ee+]+\s+[-\d.Ee+]+[^\n]*\n){3})",
+        gs_txt,
+    )
+    if cell_blocks and "CELL_PARAMETERS" in es_txt:
+        cell_blk = cell_blocks[-1].strip()
+        es_txt = re.sub(r"CELL_PARAMETERS.*?(?=ATOMIC_POSITIONS)", cell_blk + "\n\n", es_txt, flags=re.S)
+
+with open(es_in, "w", encoding="utf-8") as f:
+    f.write(es_txt)
+
+spec = {}
+if os.path.isfile(spec_path):
+    try:
+        spec = json.load(open(spec_path, "r", encoding="utf-8"))
+    except Exception:
+        spec = {}
+spec.update({
+    "nelec": int(nelec),
+    "tot_magnetization": int(tot_mag),
+    "spin_channel": int(spin_chan),
+    "homo_band": int(homo_b),
+    "lumo_band": int(lumo_b),
+    "homo_degeneracy": int(homo_deg),
+    "lumo_degeneracy": int(lumo_deg),
+    "nbnd": int(nbnd),
+    "occupations_up": [float(x) for x in occ_up],
+    "occupations_down": [float(x) for x in occ_dw],
+})
+with open(spec_path, "w", encoding="utf-8") as f:
+    json.dump(spec, f, indent=2)
+print(f"[+] Updated {es_in} from GS DFT: spin_channel={spin_chan}, bands {homo_b} (deg={homo_deg}) -> {lumo_b} (deg={lumo_deg}), nbnd={nbnd}")'''
 
             slurm_content = f"""#!/bin/bash
 # ==============================================================================
@@ -1238,7 +1488,7 @@ _check_qe_scf_converged() {{
 # 1. Run Ground State Relaxation
 if [ -f "$WORKSPACE_DIR/qe_gs_relax/pw.in" ]; then
     echo "=============================================================================="
-    echo " [1/2] Launching Ground-State DFT Relaxation in qe_gs_relax..."
+    echo " [1/3] Launching Ground-State DFT Relaxation in qe_gs_relax..."
     echo "=============================================================================="
     cd "$WORKSPACE_DIR/qe_gs_relax"
     srun --cpu-bind=cores pw.x -in pw.in > pw.out 2>&1
@@ -1247,10 +1497,18 @@ if [ -f "$WORKSPACE_DIR/qe_gs_relax/pw.in" ]; then
     cd "$WORKSPACE_DIR"
 fi
 
+# 1b. Refresh qe_es_relax/pw.in occupations (and starting R_GS coordinates) from converged qe_gs_relax/pw.out
+if [ -f "$WORKSPACE_DIR/qe_gs_relax/pw.out" ] && [ -f "$WORKSPACE_DIR/qe_es_relax/pw.in" ]; then
+    {es_env_lines}
+    python3 - "$WORKSPACE_DIR" <<'PYEOF_ES'
+{update_es_py}
+PYEOF_ES
+fi
+
 # 2. Run Excited State Relaxation
 if [ -f "$WORKSPACE_DIR/qe_es_relax/pw.in" ]; then
     echo "=============================================================================="
-    echo " [2/2] Launching Excited-State Delta-SCF Relaxation in qe_es_relax..."
+    echo " [2/3] Launching Excited-State Delta-SCF Relaxation in qe_es_relax..."
     echo "=============================================================================="
     cd "$WORKSPACE_DIR/qe_es_relax"
     srun --cpu-bind=cores pw.x -in pw.in > pw.out 2>&1
@@ -1295,26 +1553,71 @@ import sys
 ws_dir = sys.argv[1]
 es_xyz = os.path.join(ws_dir, "relaxed_es.xyz")
 es_out = os.path.join(ws_dir, "qe_es_relax", "pw.out")
-if os.path.isfile(es_xyz):
-    lines = open(es_xyz, "r", encoding="utf-8").read().splitlines()
+with open(os.path.join(ws_dir, "qe_gs_scf", "pw.in"), "r", encoding="utf-8") as f:
+    tpl = f.read()
+
+m_nat = re.search(r"\\bnat\\s*=\\s*(\\d+)", tpl, re.IGNORECASE)
+expected_nat = int(m_nat.group(1)) if m_nat else None
+
+def _extract_pw_out_geom(pw_path):
+    if not os.path.isfile(pw_path):
+        return None, 0, None
+    pw_txt = open(pw_path, "r", encoding="utf-8", errors="replace").read()
+    blocks = re.findall(
+        r"(ATOMIC_POSITIONS\\s*\\([^)]+\\)\\s*\\n(?:\\s*[A-Za-z]+\\s+[-\\d.Ee+]+\\s+[-\\d.Ee+]+\\s+[-\\d.Ee+]+[^\\n]*\\n)+)",
+        pw_txt,
+    )
+    pos_blk = None
+    n_coords = 0
+    if blocks:
+        blk_lines = [ln.strip() for ln in blocks[-1].strip().splitlines() if ln.strip()]
+        header = blk_lines[0]
+        clean_lines = [header]
+        for ln in blk_lines[1:]:
+            toks = ln.split()
+            if len(toks) >= 4:
+                clean_lines.append(f"  {{toks[0]:4s}} {{float(toks[1]):14.8f}} {{float(toks[2]):14.8f}} {{float(toks[3]):14.8f}}")
+        n_coords = len(clean_lines) - 1
+        pos_blk = "\\n".join(clean_lines)
+    cell_blocks = re.findall(
+        r"(CELL_PARAMETERS\\s*\\([^)]+\\)\\s*\\n(?:\\s*[-\\d.Ee+]+\\s+[-\\d.Ee+]+\\s+[-\\d.Ee+]+[^\\n]*\\n){{3}})",
+        pw_txt,
+    )
+    cell_blk = cell_blocks[-1].strip() if cell_blocks else None
+    return pos_blk, n_coords, cell_blk
+
+def _extract_xyz_geom(xyz_path):
+    if not os.path.isfile(xyz_path):
+        return None, 0
+    lines = open(xyz_path, "r", encoding="utf-8").read().splitlines()
+    if len(lines) < 3:
+        return None, 0
     nat = int(lines[0].strip())
     pos_lines = ["ATOMIC_POSITIONS (angstrom)"]
     for ln in lines[2:2 + nat]:
         toks = ln.split()
-        pos_lines.append(f"  {{toks[0]:4s}} {{float(toks[1]):14.8f}} {{float(toks[2]):14.8f}} {{float(toks[3]):14.8f}}")
-    pos_block = "\\n".join(pos_lines)
-else:
-    pw_txt = open(es_out, "r", encoding="utf-8", errors="replace").read()
-    blocks = re.findall(
-        r"(ATOMIC_POSITIONS\\s*\\([^)]+\\)\\s*\\n(?:[A-Za-z]+\\s+[-\\d.Ee+]+\\s+[-\\d.Ee+]+\\s+[-\\d.Ee+]+[^\\n]*\\n)+)",
-        pw_txt,
-    )
-    if not blocks:
+        if len(toks) >= 4:
+            pos_lines.append(f"  {{toks[0]:4s}} {{float(toks[1]):14.8f}} {{float(toks[2]):14.8f}} {{float(toks[3]):14.8f}}")
+    return "\\n".join(pos_lines), len(pos_lines) - 1
+
+# Prefer qe_es_relax/pw.out over relaxed_es.xyz (which may be stale without ASE)
+pos_block, n_coords, cell_block = _extract_pw_out_geom(es_out)
+if pos_block is None or (expected_nat is not None and n_coords != expected_nat):
+    xyz_block, xyz_n = _extract_xyz_geom(es_xyz)
+    if xyz_block is not None and (expected_nat is None or xyz_n == expected_nat):
+        pos_block, n_coords, cell_block = xyz_block, xyz_n, None
+    elif pos_block is None:
         raise SystemExit(f"[!] ERROR: Could not locate ATOMIC_POSITIONS in {{es_out}} for qe_gs_on_es.")
-    pos_block = blocks[-1].strip()
-with open(os.path.join(ws_dir, "qe_gs_scf", "pw.in"), "r", encoding="utf-8") as f:
-    tpl = f.read()
-out_txt = re.sub(r"ATOMIC_POSITIONS.*?(?=K_POINTS|\\Z)", pos_block + "\\n\\n", tpl, flags=re.S)
+    else:
+        raise SystemExit(
+            f"[!] ERROR: Atom count mismatch for qe_gs_on_es/pw.in (expected nat={{expected_nat}}, "
+            f"got {{n_coords}} from {{es_out}} and {{xyz_n}} from {{es_xyz}})."
+        )
+
+out_txt = tpl
+if cell_block and "CELL_PARAMETERS" in out_txt:
+    out_txt = re.sub(r"CELL_PARAMETERS.*?(?=ATOMIC_POSITIONS)", cell_block + "\\n\\n", out_txt, flags=re.S)
+out_txt = re.sub(r"ATOMIC_POSITIONS.*?(?=K_POINTS|\\Z)", pos_block + "\\n\\n", out_txt, flags=re.S)
 with open(os.path.join(ws_dir, "qe_gs_on_es", "pw.in"), "w", encoding="utf-8") as f:
     f.write(out_txt)
 PYEOF
@@ -1416,70 +1719,81 @@ echo "==========================================================================
                 es_targets = list(candidate_frames)
 
             ref_structure = at_gs if at_gs is not None else candidate_frames[0]
-            unique_syms = sorted(list(set(ref_structure.get_chemical_symbols())))
-            z_vals = {}
-            for s in unique_syms:
-                upf = self.config.pseudopotentials.get(s, "")
-                if upf:
-                    p = resolve_pseudo_path(upf, self.config.pseudo_dir)
-                    z_vals[s] = inspect_upf_metadata(p).get("z_valence")
 
-            if all(v is not None for v in z_vals.values()):
-                nelec_total = int(round(sum(z_vals[s] for s in ref_structure.get_chemical_symbols()) - float(self.config.tot_charge)))
+            gs_candidates = [
+                os.path.join(calc_base, "qe_gs_relax", "pw.out"),
+                os.path.join(calc_base, "qe_gs_scf", "pw.out"),
+            ]
+            cand_outs = sorted(glob.glob(os.path.join(dft_dir, "frame_*", "pw.out")))
+            if cand_outs:
+                gs_candidates.extend(cand_outs)
+            gs_out = next((p for p in gs_candidates if os.path.isfile(p)), None)
+
+            unique_syms = sorted(list(set(ref_structure.get_chemical_symbols())))
+            has_valid_upfs = True
+            for s in unique_syms:
+                upf = self.config.pseudopotentials.get(s, "") if self.config.pseudopotentials else ""
+                if not upf or not os.path.isfile(resolve_pseudo_path(upf, self.config.pseudo_dir)):
+                    has_valid_upfs = False
+                    break
+
+            if has_valid_upfs:
+                spec = resolve_delta_scf_spec(
+                    ref_structure,
+                    self.config,
+                    gs_pw_out_path=gs_out,
+                    workspace_dir=calc_base,
+                )
+                spin_chan = spec["spin_channel"]
+                homo_b = spec["homo_band"]
+                lumo_b = spec["lumo_band"]
+                homo_deg = spec["homo_degeneracy"]
+                lumo_deg = spec["lumo_degeneracy"]
+                gap_info = spec.get("gap_info")
+                if gap_info is not None:
+                    logger.info(
+                        f"    [i] Auto-detected lowest optical transition from GS DFT: "
+                        f"spin channel {spin_chan}, bands {homo_b} (deg={homo_deg}) -> {lumo_b} (deg={lumo_deg}) "
+                        f"[gap = {gap_info.get('gap_eV', 0.0):.3f} eV]"
+                    )
+                constrained_occupations = (spec["occupations_up"], spec["occupations_down"])
             else:
                 nelec_total = len(ref_structure) * 4
-
-            tot_mag = int(self.config.spin_multiplicity - 1) if self.config.spin_polarized else 0
-            if (nelec_total % 2) != (tot_mag % 2):
-                if nelec_total % 2 != 0:
-                    valid_mag = 1 if tot_mag <= 0 else (tot_mag if tot_mag % 2 != 0 else tot_mag + 1)
-                else:
-                    valid_mag = 0 if tot_mag <= 0 else (tot_mag if tot_mag % 2 == 0 else tot_mag + 1)
-                tot_mag = valid_mag
-
-            n_occ_max = (nelec_total + abs(tot_mag)) // 2
-            spin_chan = getattr(self.config, "delta_scf_spin_channel", None)
-            homo_b = getattr(self.config, "delta_scf_homo_band", None)
-            lumo_b = getattr(self.config, "delta_scf_lumo_band", None)
-            homo_deg = getattr(self.config, "delta_scf_homo_degeneracy", None)
-            lumo_deg = getattr(self.config, "delta_scf_lumo_degeneracy", None)
-
-            # Auto-detect from converged ground state pw.out if available
-            gs_out = os.path.join(calc_base, "qe_gs_relax", "pw.out")
-            if not os.path.isfile(gs_out):
-                cand_outs = glob.glob(os.path.join(dft_dir, "frame_*", "pw.out"))
-                if cand_outs:
-                    gs_out = sorted(cand_outs)[0]
-            gap_info = parse_qe_band_gap(gs_out, target_spin_channel=spin_chan) if os.path.isfile(gs_out) else None
-            if gap_info is not None:
-                spin_chan = spin_chan or gap_info.get("spin_channel") or 2
-                homo_b = homo_b or gap_info.get("homo_band") or n_occ_max
-                lumo_b = lumo_b or gap_info.get("lumo_band") or (n_occ_max + 1)
-                homo_deg = max(1, int(homo_deg or gap_info.get("homo_degeneracy", 1) or 1))
-                lumo_deg = max(1, int(lumo_deg or gap_info.get("lumo_degeneracy", 1) or 1))
-                logger.info(
-                    f"    [i] Auto-detected lowest optical transition from GS DFT: "
-                    f"spin channel {spin_chan}, bands {homo_b} (deg={homo_deg}) -> {lumo_b} (deg={lumo_deg}) "
-                    f"[gap = {gap_info.get('gap_eV', 0.0):.3f} eV]"
+                tot_mag = int(self.config.spin_multiplicity - 1) if self.config.spin_polarized else 0
+                if (nelec_total % 2) != (tot_mag % 2):
+                    if nelec_total % 2 != 0:
+                        tot_mag = 1 if tot_mag <= 0 else (tot_mag if tot_mag % 2 != 0 else tot_mag + 1)
+                    else:
+                        tot_mag = 0 if tot_mag <= 0 else (tot_mag if tot_mag % 2 == 0 else tot_mag + 1)
+                n_up_elec = (nelec_total + tot_mag) // 2
+                n_dw_elec = (nelec_total - tot_mag) // 2
+                n_occ_max = max(n_up_elec, n_dw_elec)
+                spin_chan = getattr(self.config, "delta_scf_spin_channel", None)
+                homo_b = getattr(self.config, "delta_scf_homo_band", None)
+                lumo_b = getattr(self.config, "delta_scf_lumo_band", None)
+                homo_deg = getattr(self.config, "delta_scf_homo_degeneracy", None)
+                lumo_deg = getattr(self.config, "delta_scf_lumo_degeneracy", None)
+                gap_info = parse_qe_band_gap(gs_out, target_spin_channel=spin_chan) if gs_out else None
+                if spin_chan is None and gap_info is not None:
+                    spin_chan = gap_info.get("spin_channel")
+                spin_chan = int(spin_chan if spin_chan is not None else (2 if n_dw_elec >= 1 else 1))
+                n_occ_chan = n_up_elec if spin_chan == 1 else n_dw_elec
+                gap_matches = gap_info is not None and gap_info.get("spin_channel") == spin_chan
+                homo_b = homo_b or (gap_info.get("homo_band") if gap_matches else None) or n_occ_chan
+                lumo_b = lumo_b or (gap_info.get("lumo_band") if gap_matches else None) or (n_occ_chan + 1)
+                homo_deg = max(1, int(homo_deg or (gap_info.get("homo_degeneracy", 1) if gap_matches else 1) or 1))
+                lumo_deg = max(1, int(lumo_deg or (gap_info.get("lumo_degeneracy", 1) if gap_matches else 1) or 1))
+                nbnd = max(lumo_b + lumo_deg - 1, homo_b + 1, n_occ_max) + 8
+                constrained_occupations = build_delta_scf_occupations(
+                    nelec=nelec_total,
+                    tot_magnetization=tot_mag,
+                    nbnd=nbnd,
+                    homo_band=homo_b,
+                    lumo_band=lumo_b,
+                    spin_channel=spin_chan,
+                    lumo_degeneracy=lumo_deg,
+                    homo_degeneracy=homo_deg,
                 )
-            else:
-                spin_chan = spin_chan or 2
-                homo_b = homo_b or n_occ_max
-                lumo_b = lumo_b or (n_occ_max + 1)
-                homo_deg = max(1, int(homo_deg or 1))
-                lumo_deg = max(1, int(lumo_deg or 1))
-            nbnd = max(lumo_b + lumo_deg - 1, homo_b + 1, n_occ_max) + 8
-
-            constrained_occupations = build_delta_scf_occupations(
-                nelec=nelec_total,
-                tot_magnetization=tot_mag,
-                nbnd=nbnd,
-                homo_band=homo_b,
-                lumo_band=lumo_b,
-                spin_channel=spin_chan,
-                lumo_degeneracy=lumo_deg,
-                homo_degeneracy=homo_deg,
-            )
 
             for i, fr in enumerate(es_targets):
                 cand_idx = fr.info.get("candidate_index", i)
@@ -2006,10 +2320,14 @@ echo "[+] Array Task $SLURM_ARRAY_TASK_ID finished successfully at $(date)"
                         except Exception as e:
                             logger.warning(f"[-] Could not parse ES structure from {pw_in}: {e}")
 
+            gs_energy_by_id = {
+                str(f.info["frame_id"]): float(f.info["energy"])
+                for f in labeled_gs
+                if "frame_id" in f.info and "energy" in f.info
+            }
             for i, fr in enumerate(es_targets):
                 cand_idx = fr.info.get("candidate_index", i)
                 frame_id = fr.info.get("frame_id") or fr.info.get("label") or f"frame_{cand_idx:02d}"
-                stype = fr.info.get("sample_type", "franck_condon")
 
                 cdir_es = os.path.join(dft_es_dir, f"frame_es_{cand_idx:03d}_{frame_id}")
                 pw_out = os.path.join(cdir_es, "pw.out")
@@ -2024,11 +2342,9 @@ echo "[+] Array Task $SLURM_ARRAY_TASK_ID finished successfully at $(date)"
                                 at.calc = None
                                 at.info["energy"] = e_ev
                                 at.arrays["forces"] = f_ev_a
-                                at.info["electronic_state"] = "excited"
-                                at.info["sample_type"] = stype
-                                at.info["qe_status"] = "converged"
-                                if "lambda" in fr.info:
-                                    at.info["lambda"] = fr.info["lambda"]
+                                self._populate_es_frame_metadata(
+                                    at, fr, cdir_es, gs_energy_by_id=gs_energy_by_id
+                                )
                                 labeled_es.append(at)
                     except Exception:
                         pass

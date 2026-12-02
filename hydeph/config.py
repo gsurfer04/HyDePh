@@ -436,6 +436,10 @@ class ToolkitConfig:
         "core" (defect-core localized only), or "whole" (uniform whole supercell).
     rattle_cutoff : float
         Defect-core localization cutoff distance in Angstroms. Default is 6.0.
+    max_sample_energy_above_min_eV_atom : float, optional
+        Maximum foundation-potential excess energy (eV/atom above equilibrium) permitted during
+        Stage 2 sampling. Over-strain rattle frames are scaled back and MD frames are pre-screened.
+        Default is 0.12 (set null to disable).
 
     nep_neurons : int
         Number of neurons in Delta-NEP hidden layer. Default is 30.
@@ -618,6 +622,7 @@ class ToolkitConfig:
     replace_failed_frames: bool = False
     rattle_mode: str = "hybrid"  # "hybrid", "core", or "whole"
     rattle_cutoff: float = 6.0  # Core rattle radius cutoff in Angstroms
+    max_sample_energy_above_min_eV_atom: Optional[float] = 0.12
 
     delta_nep_generation: int = 1
     nep_neurons: int = 30
@@ -1382,6 +1387,14 @@ class ToolkitConfig:
             raise ValueError(f"Invalid n_hessian_frames: {self.n_hessian_frames}. Must be >= 0.")
         if int(self.n_pristine_rattle_frames) < 0:
             raise ValueError(f"Invalid n_pristine_rattle_frames: {self.n_pristine_rattle_frames}. Must be >= 0.")
+        if (
+            self.max_sample_energy_above_min_eV_atom is not None
+            and float(self.max_sample_energy_above_min_eV_atom) <= 0.0
+        ):
+            raise ValueError(
+                f"Invalid max_sample_energy_above_min_eV_atom: {self.max_sample_energy_above_min_eV_atom}. "
+                "Must be > 0 or null."
+            )
 
         # NEP hyperparameters validation
         if int(self.nep_steps) < 1:

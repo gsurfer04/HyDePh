@@ -1,6 +1,7 @@
 """Verification tests for Phase 6: Training Set Sampling (§3.3) and Lineshape Defaults (§3.4)."""
 
 import numpy as np
+import pytest
 from ase import Atoms
 from unittest.mock import MagicMock
 from hydeph.config import ToolkitConfig
@@ -264,4 +265,43 @@ def test_md_fps_skips_step0_and_deduplicates_frames(tmp_path):
         assert not is_duplicate_geometry(fr, at_es)
         for j in range(i):
             assert not is_duplicate_geometry(fr, selected[j])
+
+
+def test_foundation_energy_guard_scales_stiff_rattles(tmp_path):
+    """Verify foundation energy screening scales back over-strain rattles while keeping non-zero sampling."""
+    from ase.build import bulk
+    from ase.calculators.calculator import Calculator, all_changes
+
+    at_gs = bulk("SiC", crystalstructure="zincblende", a=4.20).repeat((2, 2, 2))
+    eq_pos = at_gs.positions.copy()
+
+    class StiffHarmonicCalc(Calculator):
+        implemented_properties = ["energy", "forces"]
+
+        def calculate(self, atoms=None, properties=None, system_changes=all_changes):
+            super().calculate(atoms, properties, system_changes)
+            disp = atoms.positions - eq_pos
+            self.results["energy"] = 80.0 * float(np.sum(disp ** 2))
+            self.results["forces"] = -160.0 * disp
+
+    calc = StiffHarmonicCalc()
+    limit_per_atom = 0.08
+    cfg = _make_cfg(
+        tmp_path / "ws_e_guard",
+        n_phonon_frames=6,
+        max_sample_energy_above_min_eV_atom=limit_per_atom,
+        random_seed=42,
+    )
+    sampler = FrameSampler(cfg, calc_foundation=calc)
+    rattles = sampler.sample_defect_core_rattling(at_gs, n_frames=6)
+
+    assert len(rattles) == 6
+    e0 = sampler._try_foundation_energy(at_gs)
+    assert e0 == pytest.approx(0.0)
+    assert any("energy_guard_scale" in fr.info for fr in rattles)
+
+    for fr in rattles:
+        de_per_atom = (sampler._try_foundation_energy(fr) - e0) / len(fr)
+        assert 0.0 < de_per_atom <= limit_per_atom + 1e-4
+
 

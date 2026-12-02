@@ -311,48 +311,56 @@ def run_pipeline(
         at_es, dq_fc = builder.generate_excited_state_geometry(at_gs, force_relax=(1 in force_stages))
     else:
         logger.info(f"\n[STEP 1/6] Skipping Defect Construction (resuming from stage {from_stage})...")
-        if not os.path.isfile(gs_xyz):
-            # Check if converged qe_gs_relax/pw.out exists in workspace
-            cand_out = os.path.join(config.workspace_dir, "qe_gs_relax", "pw.out")
-            if os.path.isfile(cand_out):
+        cand_gs_out = os.path.join(config.workspace_dir, "qe_gs_relax", "pw.out")
+        gs_stale = (
+            os.path.isfile(gs_xyz)
+            and os.path.isfile(cand_gs_out)
+            and os.path.getmtime(cand_gs_out) > os.path.getmtime(gs_xyz)
+        )
+        if not os.path.isfile(gs_xyz) or gs_stale:
+            if os.path.isfile(cand_gs_out):
                 try:
                     from .qe_runner import parse_qe_relaxation_output
-                    at_parsed, e_ev = parse_qe_relaxation_output(cand_out, require_converged=True)
+                    at_parsed, e_ev = parse_qe_relaxation_output(cand_gs_out, require_converged=True)
                     if at_parsed is not None:
                         os.makedirs(config.workspace_dir, exist_ok=True)
                         ase.io.write(gs_xyz, at_parsed, format="extxyz")
-                        logger.info(f"[+] Discovered converged relaxation output at '{cand_out}', extracted to '{gs_xyz}'")
+                        logger.info(f"[+] Discovered converged relaxation output at '{cand_gs_out}', extracted to '{gs_xyz}'")
                 except Exception as e:
-                    logger.warning(f"[-] Could not parse '{cand_out}': {e}")
+                    logger.warning(f"[-] Could not parse '{cand_gs_out}': {e}")
             if not os.path.isfile(gs_xyz):
                 raise FileNotFoundError(
                     f"Cannot resume from stage {from_stage}: Relaxed ground state '{gs_xyz}' not found in workspace '{config.workspace_dir}'. "
                     "Run stage 1 first or set --from-stage 1."
                 )
         at_gs = ase.io.read(gs_xyz)
-        if not os.path.isfile(es_xyz):
-            if getattr(config, "excited_cell_path", None) and os.path.isfile(config.excited_cell_path):
+        cand_es_out = os.path.join(config.workspace_dir, "qe_es_relax", "pw.out")
+        es_stale = (
+            os.path.isfile(es_xyz)
+            and os.path.isfile(cand_es_out)
+            and os.path.getmtime(cand_es_out) > os.path.getmtime(es_xyz)
+        )
+        if not os.path.isfile(es_xyz) or es_stale:
+            if not os.path.isfile(es_xyz) and getattr(config, "excited_cell_path", None) and os.path.isfile(config.excited_cell_path):
                 shutil.copy2(config.excited_cell_path, es_xyz)
                 logger.info(f"[+] Imported excited state from '{config.excited_cell_path}' -> '{es_xyz}'")
-            else:
-                cand_es_out = os.path.join(config.workspace_dir, "qe_es_relax", "pw.out")
-                if os.path.isfile(cand_es_out):
-                    try:
-                        from .qe_runner import parse_qe_relaxation_output
-                        at_parsed, e_ev = parse_qe_relaxation_output(cand_es_out, require_converged=True)
-                        if at_parsed is not None:
-                            os.makedirs(config.workspace_dir, exist_ok=True)
-                            ase.io.write(es_xyz, at_parsed, format="extxyz")
-                            logger.info(f"[+] Discovered converged excited relaxation output at '{cand_es_out}', extracted to '{es_xyz}'")
-                        else:
-                            raise RuntimeError(
-                                f"Cannot resume from stage {from_stage}: Excited-state relaxation output '{cand_es_out}' "
-                                "exists but did NOT converge. Inspect qe_es_relax/pw.out, fix SCF/BFGS convergence, and re-run."
-                            )
-                    except RuntimeError:
-                        raise
-                    except Exception as e:
-                        logger.warning(f"[-] Could not parse '{cand_es_out}': {e}")
+            elif os.path.isfile(cand_es_out):
+                try:
+                    from .qe_runner import parse_qe_relaxation_output
+                    at_parsed, e_ev = parse_qe_relaxation_output(cand_es_out, require_converged=True)
+                    if at_parsed is not None:
+                        os.makedirs(config.workspace_dir, exist_ok=True)
+                        ase.io.write(es_xyz, at_parsed, format="extxyz")
+                        logger.info(f"[+] Discovered converged excited relaxation output at '{cand_es_out}', extracted to '{es_xyz}'")
+                    elif not os.path.isfile(es_xyz):
+                        raise RuntimeError(
+                            f"Cannot resume from stage {from_stage}: Excited-state relaxation output '{cand_es_out}' "
+                            "exists but did NOT converge. Inspect qe_es_relax/pw.out, fix SCF/BFGS convergence, and re-run."
+                        )
+                except RuntimeError:
+                    raise
+                except Exception as e:
+                    logger.warning(f"[-] Could not parse '{cand_es_out}': {e}")
         if os.path.isfile(es_xyz):
             at_es = ase.io.read(es_xyz)
         else:
@@ -726,14 +734,34 @@ def run_pipeline(
     pre_refinement_gs_max_force = max_f
     refinement_max_displacement_A = 0.0
 
+    lcom_cfg = getattr(config, "anharmonic_layer_com_constraint", "auto")
+    lcom_enabled = (
+        True
+        if lcom_cfg is True
+        else (False if lcom_cfg is False else str(lcom_cfg).strip().lower() in ("auto", "xy", "xyz"))
+    )
+
+    def _refine_with_layer_com_guard(at_in: Atoms, calc_obj: Any, state_tag: str) -> Atoms:
+        from ase.optimize import BFGS
+        from .lineshape import attach_layer_com_constraint
+
+        at_opt = at_in.copy()
+        layer_lock = attach_layer_com_constraint(at_opt, axes=(0, 1, 2)) if lcom_enabled else None
+        if layer_lock is not None:
+            logger.info(
+                f"    [+] Layered crystal per-layer COM lock active during {state_tag} refinement "
+                f"({len(layer_lock.layers)} sheets, axes=(0, 1, 2))."
+            )
+        at_opt.calc = calc_obj
+        BFGS(at_opt, logfile=None).run(fmax=0.01, steps=50)
+        if layer_lock is not None:
+            at_opt.set_constraint()
+        at_opt.info = dict(at_in.info)
+        return at_opt
+
     if max_f > 0.015 or 5 in force_stages:
         logger.info("[-] Refining Ground State equilibrium on Hybrid Potential...")
-        from ase.optimize import BFGS
-        at_gs_hybrid = at_gs.copy()
-        at_gs_hybrid.calc = hybrid_calc
-        opt = BFGS(at_gs_hybrid, logfile=None)
-        opt.run(fmax=0.01, steps=50)
-        at_gs_hybrid.info = dict(at_gs.info)
+        at_gs_hybrid = _refine_with_layer_com_guard(at_gs, hybrid_calc, "ground-state")
         dr_fc = mic_displacement(at_es.positions, at_gs.positions, at_gs.cell)
         at_es_hybrid = at_gs_hybrid.copy()
         at_es_hybrid.positions = at_gs_hybrid.positions + dr_fc
@@ -778,12 +806,7 @@ def run_pipeline(
         es_refinement_max_displacement_A = 0.0
         if max_f_es > 0.015 or 5 in force_stages:
             logger.info("[-] Refining Excited State equilibrium on Hybrid Potential...")
-            from ase.optimize import BFGS
-            at_es_refined = at_es.copy()
-            at_es_refined.calc = hybrid_calc_es
-            opt_es = BFGS(at_es_refined, logfile=None)
-            opt_es.run(fmax=0.01, steps=50)
-            at_es_refined.info = dict(at_es.info)
+            at_es_refined = _refine_with_layer_com_guard(at_es, hybrid_calc_es, "excited-state")
             e_es_opt = at_es_refined.get_potential_energy()
             f_es_opt = float(np.abs(at_es_refined.get_forces()).max())
             es_refinement_max_displacement_A = float(

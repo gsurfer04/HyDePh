@@ -5,6 +5,29 @@ All notable changes to HyDePh will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.12.1] - 2026-12-02
+
+### Added
+- **Stage 2 Foundation-Energy Screening (`hydeph/config.py`, `hydeph/frame_sampler.py`)**:
+  - Added `max_sample_energy_above_min_eV_atom` (default `0.12` eV/atom above equilibrium; `null` disables) with Stage 2 manifest cache invalidation.
+  - Added `_apply_foundation_energy_guard` to rescale over-strain rattle displacements via harmonic scaling and bisection and filter high-strain MD spikes before Farthest Point Sampling.
+- **Layered vdW Per-Layer COM Lock in Stage 5 & Stage 6 Relaxation (`hydeph/lineshape.py`, `hydeph/pipeline.py`)**:
+  - Extracted `attach_layer_com_constraint` and applied `(x, y, z)` per-layer center-of-mass locking during Stage 5 hybrid refinement and Stage 6 embedded supercell relaxation for stacked layered crystals ($\ge 2$ sheets), preventing rigid sheet drift and preserving exact DFT core optical forces (`load_dft_optical_forces`).
+
+### Changed
+- **Excited-State Outlier Filtering (`hydeph/delta_trainer.py`, `hydeph/qe/runner.py`)**:
+  - Upgraded `filter_es_state_crossing_outliers` with excitation-scaled $\Delta E_{\mathrm{vert}}$ bounds (`min_dev_eV=0.25`, `rel_dev_frac=0.35`, `z_thresh=3.5`), downward collapse gating, and Kohn-Sham gap-collapse filtering (`hole_electron_gap_eV`).
+  - Unified `_populate_es_frame_metadata` across local excited-state labeling and SLURM output ingestion (`ingest_completed_calculations`) to populate `hole_electron_gap_eV` and `delta_e_vert_eV` uniformly.
+
+### Fixed
+- **Doublet & Open-Shell $\Delta\text{SCF}$ Occupations (`hydeph/qe/io.py`, `hydeph/qe/parsers.py`, `hydeph/qe/runner.py`)**:
+  - Fixed per-spin-channel electron counts (`n_up`, `n_dw`) when `gap_info` is unavailable or spin-mismatched, rejected invalid `lumo_band <= homo_band` transitions in `build_delta_scf_occupations`, guarded `parse_qe_band_gap` against collapsed ($\le 0.05\ \text{eV}$) channels, and validated `constrained_occupations` on cache reuse.
+  - Added step `# 1b` in `submit_relaxations_pure_qe.slurm` to refresh `qe_es_relax/pw.in` `OCCUPATIONS`, `nbnd`, coordinates, and `delta_scf_spec.json` from `qe_gs_relax/pw.out`.
+- **Conjugate `qe_gs_on_es` Coordinate Extraction & Stale Resume Refresh (`hydeph/qe/runner.py`, `hydeph/pipeline.py`)**:
+  - Prioritized `qe_es_relax/pw.out` over `relaxed_es.xyz` in `submit_relaxations_pure_qe.slurm` step `[3/3]`, validated extracted atom counts against `nat`, stripped `if_pos` columns, and propagated updated `CELL_PARAMETERS`.
+  - Refreshed `relaxed_gs.xyz` and `relaxed_es.xyz` on `--from-stage 2` resumption when `qe_*_relax/pw.out` is newer than cached `.xyz` files.
+- Expanded automated test coverage across `tests/test_delta_scf_spec.py`, `tests/test_delta_scf_and_paired_nep.py`, `tests/test_leonardo_hpc.py`, `tests/test_sampling_and_lineshape_defaults.py`, `tests/test_qc_and_committee.py`, and `tests/test_phonon_embedding_and_lineshapes.py` (`246` passing tests).
+
 ## [0.12.0] - 2026-11-26
 
 ### Added

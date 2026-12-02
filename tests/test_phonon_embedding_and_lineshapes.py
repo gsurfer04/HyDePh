@@ -475,3 +475,64 @@ def test_foundation_bulk_stability_diagnostic():
     assert worst_unstable > 0.0
 
 
+def test_attach_layer_com_constraint_prevents_sheet_drift_while_allowing_bond_relax():
+    """Verify attach_layer_com_constraint locks per-layer COM on stacked sheets without blocking internal relaxation."""
+    from ase.calculators.calculator import Calculator, all_changes
+    from ase.optimize import BFGS
+    from hydeph.lineshape import attach_layer_com_constraint
+
+    # Build a 2-layer stacked rectangular B2N2 slab (8 atoms total, interlayer c/2 = 3.3 A, intralayer ~ 1.45 A)
+    pos0 = np.array([
+        [0.00, 0.00, 0.0],
+        [1.45, 0.00, 0.0],
+        [0.00, 1.45, 0.0],
+        [1.45, 1.45, 0.0],
+        [0.00, 0.00, 3.3],
+        [1.45, 0.00, 3.3],
+        [0.00, 1.45, 3.3],
+        [1.45, 1.45, 3.3],
+    ])
+    # Slightly stretch bond between atoms 4 and 5 in layer 1 while preserving layer-1 COM
+    pos_init = pos0.copy()
+    pos_init[4, 0] -= 0.08
+    pos_init[5, 0] += 0.08
+    at = Atoms("C8", positions=pos_init, cell=[5.0, 5.0, 6.6], pbc=True)
+
+    # Conservative calculator with linear interlayer drift potential + internal harmonic bond on pair (4, 5)
+    f_drift = np.zeros((8, 3))
+    f_drift[:4] = np.array([-0.05, -0.04, -0.03])
+    f_drift[4:] = np.array([+0.05, +0.04, +0.03])
+
+    class DriftPlusBondCalc(Calculator):
+        implemented_properties = ["energy", "forces"]
+
+        def calculate(self, atoms=None, properties=("energy", "forces"), system_changes=all_changes):
+            super().calculate(atoms, properties, system_changes)
+            r45 = atoms.positions[5, 0] - atoms.positions[4, 0]
+            dr = r45 - 1.45
+            e = 5.0 * dr ** 2 - float(np.sum(f_drift * atoms.positions))
+            f = f_drift.copy()
+            f[4, 0] += 10.0 * dr
+            f[5, 0] -= 10.0 * dr
+            self.results["energy"] = float(e)
+            self.results["forces"] = f
+
+    lock = attach_layer_com_constraint(at, axes=(0, 1, 2))
+    assert lock is not None and len(lock.layers) == 2
+
+    masses = at.get_masses()
+    com0_before = np.sum(at.positions[:4] * masses[:4, None], axis=0) / np.sum(masses[:4])
+    com1_before = np.sum(at.positions[4:] * masses[4:, None], axis=0) / np.sum(masses[4:])
+
+    at.calc = DriftPlusBondCalc()
+    BFGS(at, logfile=None).run(fmax=0.005, steps=30)
+
+    com0_after = np.sum(at.positions[:4] * masses[:4, None], axis=0) / np.sum(masses[:4])
+    com1_after = np.sum(at.positions[4:] * masses[4:, None], axis=0) / np.sum(masses[4:])
+
+    assert np.allclose(com0_after, com0_before, atol=1e-10)
+    assert np.allclose(com1_after, com1_before, atol=1e-10)
+    assert abs((at.positions[5, 0] - at.positions[4, 0]) - 1.45) < 0.01
+
+
+

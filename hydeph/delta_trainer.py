@@ -240,10 +240,13 @@ def filter_es_state_crossing_outliers(
     labeled_frames_gs: List[Atoms],
     labeled_frames_es: List[Atoms],
     min_pairs: int = 8,
-    z_thresh: float = 4.0,
-    min_dev_eV: float = 0.65,
+    z_thresh: float = 3.5,
+    min_dev_eV: float = 0.25,
+    rel_dev_frac: float = 0.35,
+    min_gap_floor_eV: float = 0.45,
+    min_gap_ratio: float = 0.45,
 ) -> Tuple[List[Atoms], List[str]]:
-    """Filters ES Delta-SCF orbital-crossing outliers using robust MAD of vertical excitation energy."""
+    """Filters ES Delta-SCF orbital-crossing outliers using robust Delta E_vert MAD and KS gap collapse."""
     if not labeled_frames_gs or not labeled_frames_es:
         return list(labeled_frames_es), []
 
@@ -268,30 +271,69 @@ def filter_es_state_crossing_outliers(
             continue
         matched_evert.append((idx, str(fid), e_es - gs_energy_by_id[str(fid)]))
 
-    if len(matched_evert) < min_pairs:
-        return list(labeled_frames_es), []
+    gap_by_idx: Dict[int, float] = {}
+    for idx, fr in enumerate(labeled_frames_es):
+        raw_gap = fr.info.get("hole_electron_gap_eV")
+        if raw_gap is None:
+            continue
+        try:
+            gval = float(raw_gap)
+            if np.isfinite(gval):
+                gap_by_idx[idx] = gval
+        except (TypeError, ValueError):
+            continue
 
-    vals = np.array([item[2] for item in matched_evert], dtype=float)
-    median_ev = float(np.median(vals))
-    mad = float(np.median(np.abs(vals - median_ev)))
-    robust_std = max(1.4826 * mad, 0.05)
-    dev_limit = max(min_dev_eV, z_thresh * robust_std)
+    has_enough_evert = len(matched_evert) >= min_pairs
+    has_enough_gaps = len(gap_by_idx) >= min_pairs
+    if not has_enough_evert and not has_enough_gaps:
+        return list(labeled_frames_es), []
 
     drop_indices = set()
     dropped_ids: List[str] = []
-    for idx, fid, ev in matched_evert:
-        fr = labeled_frames_es[idx]
-        # Never drop Franck-Condon optical path frames
-        if fr.info.get("sample_type") == "franck_condon":
-            continue
-        collapsed = (median_ev > 0.5 and ev <= 0.1)
-        if collapsed or abs(ev - median_ev) > dev_limit:
-            drop_indices.add(idx)
-            dropped_ids.append(fid)
-            logger.warning(
-                f"    [!] Filtering ES Delta-SCF state-crossing outlier '{fid}': "
-                f"Delta E_vert = {ev:.4f} eV (median = {median_ev:.4f} eV, threshold = +/-{dev_limit:.3f} eV)"
-            )
+    reasons_by_idx: Dict[int, str] = {}
+
+    if has_enough_evert:
+        vals = np.array([item[2] for item in matched_evert], dtype=float)
+        median_ev = float(np.median(vals))
+        mad = float(np.median(np.abs(vals - median_ev)))
+        robust_std = max(1.4826 * mad, 0.05)
+        dev_limit = max(min_dev_eV, rel_dev_frac * abs(median_ev), z_thresh * robust_std)
+        ev_collapse_floor = max(0.15, 0.48 * median_ev) if median_ev > 0.5 else -np.inf
+
+        for idx, fid, ev in matched_evert:
+            fr = labeled_frames_es[idx]
+            if fr.info.get("sample_type") == "franck_condon":
+                continue
+            collapsed = ev <= ev_collapse_floor
+            if collapsed or abs(ev - median_ev) > dev_limit:
+                drop_indices.add(idx)
+                reasons_by_idx[idx] = (
+                    f"Delta E_vert = {ev:.4f} eV (median = {median_ev:.4f} eV, "
+                    f"floor = {ev_collapse_floor:.3f} eV, threshold = +/-{dev_limit:.3f} eV)"
+                )
+
+    if has_enough_gaps:
+        median_gap = float(np.median(list(gap_by_idx.values())))
+        if median_gap > 0.5:
+            gap_floor = max(min_gap_floor_eV, min_gap_ratio * median_gap)
+            for idx, gval in gap_by_idx.items():
+                fr = labeled_frames_es[idx]
+                if fr.info.get("sample_type") == "franck_condon":
+                    continue
+                if gval <= gap_floor:
+                    drop_indices.add(idx)
+                    gap_msg = f"hole_electron_gap = {gval:.4f} eV <= {gap_floor:.3f} eV (median = {median_gap:.4f} eV)"
+                    if idx in reasons_by_idx:
+                        reasons_by_idx[idx] = f"{reasons_by_idx[idx]}; {gap_msg}"
+                    else:
+                        reasons_by_idx[idx] = gap_msg
+
+    for idx in sorted(drop_indices):
+        fid = str(labeled_frames_es[idx].info.get("frame_id", f"frame_{idx}"))
+        dropped_ids.append(fid)
+        logger.warning(
+            f"    [!] Filtering ES Delta-SCF state-crossing outlier '{fid}': {reasons_by_idx[idx]}"
+        )
 
     if not drop_indices or (len(labeled_frames_es) - len(drop_indices)) < 6:
         return list(labeled_frames_es), []

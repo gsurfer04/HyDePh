@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import math
 import logging
 from itertools import zip_longest
 from typing import List, Optional
@@ -24,6 +25,7 @@ DEFAULT_MIN_BOND_RATIO = 0.85
 DEFAULT_MAX_DISP_RATIO = 0.20
 DEFAULT_MAX_SIGMA_BOND_RATIO = 0.055
 DEFAULT_DUPLICATE_TOL_A = 1e-3
+DEFAULT_MAX_SAMPLE_ENERGY_EV_ATOM = 0.12
 
 
 def farthest_point_sampling(descriptor_matrix: np.ndarray, n_select: int) -> List[int]:
@@ -168,6 +170,75 @@ class FrameSampler:
         else:
             self.calc_foundation = None
 
+    def _try_foundation_energy(self, atoms: Atoms) -> Optional[float]:
+        """Returns foundation potential energy, or None if unavailable."""
+        if self.calc_foundation is None:
+            return None
+        try:
+            trial = clean_candidate_atoms(atoms)
+            trial.calc = self.calc_foundation
+            val = trial.get_potential_energy()
+            if not isinstance(val, bool) and isinstance(val, (int, float, np.floating)):
+                fval = float(val)
+                return fval if math.isfinite(fval) else None
+        except Exception:
+            return None
+        return None
+
+    def _apply_foundation_energy_guard(
+        self,
+        ref_atoms: Atoms,
+        displacements: np.ndarray,
+        e_ref: Optional[float] = None,
+    ) -> tuple[np.ndarray, float]:
+        """Scales displacements when foundation excess energy exceeds the configured per-atom bound."""
+        disp = np.asarray(displacements, dtype=float)
+        max_e = getattr(self.config, "max_sample_energy_above_min_eV_atom", DEFAULT_MAX_SAMPLE_ENERGY_EV_ATOM)
+        if max_e is None or float(max_e) <= 0.0 or len(ref_atoms) == 0:
+            return disp, 1.0
+        base_e = e_ref if e_ref is not None else self._try_foundation_energy(ref_atoms)
+        if base_e is None:
+            return disp, 1.0
+
+        limit_ev = float(max_e) * len(ref_atoms)
+        trial = clean_candidate_atoms(ref_atoms)
+        trial.positions = ref_atoms.positions + disp
+        e_full = self._try_foundation_energy(trial)
+        if e_full is None:
+            return disp, 1.0
+        de_full = e_full - base_e
+        if de_full <= limit_ev:
+            return disp, 1.0
+
+        # Use harmonic amplitude estimate first (dE ~ scale^2), then refine by bisection.
+        lo, hi = 0.0, 1.0
+        if de_full > 0.0:
+            alpha = min(0.95, 0.98 * math.sqrt(limit_ev / de_full))
+            if alpha > 0.0:
+                trial.positions = ref_atoms.positions + alpha * disp
+                e_alpha = self._try_foundation_energy(trial)
+                if e_alpha is not None:
+                    de_alpha = e_alpha - base_e
+                    if de_alpha <= limit_ev:
+                        if de_alpha >= 0.85 * limit_ev:
+                            return disp * alpha, float(alpha)
+                        lo = alpha
+                    else:
+                        hi = alpha
+
+        for _ in range(8):
+            mid = 0.5 * (lo + hi)
+            trial.positions = ref_atoms.positions + mid * disp
+            e_mid = self._try_foundation_energy(trial)
+            if e_mid is None:
+                return disp * lo, float(lo)
+            if (e_mid - base_e) <= limit_ev:
+                lo = mid
+            else:
+                hi = mid
+
+        return disp * lo, float(lo)
+
     def _compute_core_descriptors(self, frames: List[Atoms], at_ref: Atoms, r_cutoff: float = 6.0) -> np.ndarray:
         """Computes defect-core feature vectors for FPS using NEP descriptors or PBC-safe local geometry."""
         center = get_defect_center(at_ref)
@@ -240,14 +311,18 @@ class FrameSampler:
         n_gs = n_frames - n_es
         d_min_gs = min_interatomic_distance(at_gs)
         d_min_es = min_interatomic_distance(at_es) if at_es is not None else d_min_gs
+        e_ref_gs = self._try_foundation_energy(at_gs)
+        e_ref_es = self._try_foundation_energy(at_es) if at_es is not None else e_ref_gs
 
         rattle_frames = []
         n_guarded = 0
+        n_energy_guarded = 0
         for i in range(n_frames):
             use_es = (i >= n_gs and at_es is not None)
             ref_atoms = at_es if use_es else at_gs
             ref_state = "excited" if use_es else "ground"
             d_ref = d_min_es if use_es else d_min_gs
+            e_ref = e_ref_es if use_es else e_ref_gs
 
             at = clean_candidate_atoms(ref_atoms)
             center = get_defect_center(ref_atoms)
@@ -272,6 +347,10 @@ class FrameSampler:
             if sigma < raw_sigma - 1e-6 or guard_scale < 1.0 - 1e-6:
                 n_guarded += 1
 
+            displacements, e_scale = self._apply_foundation_energy_guard(ref_atoms, displacements, e_ref=e_ref)
+            if e_scale < 1.0 - 1e-6:
+                n_energy_guarded += 1
+
             at.positions += displacements
             label = f"rattle_{i:02d}"
             at.info["sample_type"] = "core_rattle"
@@ -280,6 +359,8 @@ class FrameSampler:
             at.info["rattle_sigma"] = float(sigma)
             if guard_scale < 1.0 - 1e-6:
                 at.info["displacement_guard_scale"] = float(guard_scale)
+            if e_scale < 1.0 - 1e-6:
+                at.info["energy_guard_scale"] = float(e_scale)
             at.info["reference_state"] = ref_state
             rattle_frames.append(at)
 
@@ -287,6 +368,7 @@ class FrameSampler:
             f"[+] Phase 2: Generated {len(rattle_frames)} rattle frames "
             f"(mode='{mode}', cutoff={cutoff} A, GS={n_gs}, ES={n_es}"
             + (f", displacement-guarded={n_guarded}" if n_guarded else "")
+            + (f", energy-guarded={n_energy_guarded}" if n_energy_guarded else "")
             + ")"
         )
         return rattle_frames
@@ -353,6 +435,7 @@ class FrameSampler:
             pristine_sc = pristine_uc.repeat(supercell_rep)
             d_min_prist = min_interatomic_distance(pristine_sc)
             eff_sigma = _cap_rattle_sigma(sigma, d_min_prist)
+            e_ref_prist = self._try_foundation_energy(pristine_sc)
 
             seed = self.config.random_seed + 900
             rng = np.random.RandomState(seed)
@@ -361,6 +444,7 @@ class FrameSampler:
                 at = clean_candidate_atoms(pristine_sc)
                 displacements = rng.normal(0.0, eff_sigma, at.positions.shape)
                 displacements, guard_scale = apply_displacement_guard(pristine_sc, displacements, d_min_ref=d_min_prist)
+                displacements, e_scale = self._apply_foundation_energy_guard(pristine_sc, displacements, e_ref=e_ref_prist)
                 at.positions += displacements
                 label = f"pristine_rattle_{i:02d}"
                 at.info["sample_type"] = "pristine_rattle"
@@ -369,6 +453,8 @@ class FrameSampler:
                 at.info["rattle_sigma"] = float(eff_sigma)
                 if guard_scale < 1.0 - 1e-6:
                     at.info["displacement_guard_scale"] = float(guard_scale)
+                if e_scale < 1.0 - 1e-6:
+                    at.info["energy_guard_scale"] = float(e_scale)
                 at.info["is_pristine"] = True
                 pristine_frames.append(at)
 
@@ -471,6 +557,24 @@ class FrameSampler:
                     if all(fr is not kept for kept in traj_pool):
                         traj_pool.append(fr)
 
+            e_ref = self._try_foundation_energy(init_atoms)
+            max_e = getattr(self.config, "max_sample_energy_above_min_eV_atom", DEFAULT_MAX_SAMPLE_ENERGY_EV_ATOM)
+            if e_ref is not None and max_e is not None and float(max_e) > 0.0 and len(traj_pool) > n_pick:
+                max_excess = float(max_e) * len(init_atoms)
+                screened = []
+                for fr in traj_pool:
+                    e_fr = self._try_foundation_energy(fr)
+                    if e_fr is None or (e_fr - e_ref) <= max_excess:
+                        screened.append(fr)
+                if len(screened) >= n_pick:
+                    n_e_dropped = len(traj_pool) - len(screened)
+                    if n_e_dropped > 0:
+                        logger.info(
+                            f"    [i] Phase 3 ({state_name}): Filtered {n_e_dropped} high-strain MD frame(s) "
+                            f"(> {float(max_e):.3f} eV/atom above reference) before FPS."
+                        )
+                    traj_pool = screened
+
             feature_matrix = self._compute_core_descriptors(traj_pool, init_atoms)
             ranked_count = len(traj_pool) if n_pick >= len(traj_pool) else min(len(traj_pool), max(n_pick * 3, n_pick + 10))
             ranked_indices = farthest_point_sampling(feature_matrix, ranked_count)
@@ -523,6 +627,9 @@ class FrameSampler:
             "n_pristine_rattle_frames": getattr(self.config, "n_pristine_rattle_frames", 0),
             "rattle_mode": getattr(self.config, "rattle_mode", "hybrid"),
             "rattle_cutoff": getattr(self.config, "rattle_cutoff", 6.0),
+            "max_sample_energy_above_min_eV_atom": getattr(
+                self.config, "max_sample_energy_above_min_eV_atom", DEFAULT_MAX_SAMPLE_ENERGY_EV_ATOM
+            ),
             "random_seed": self.config.random_seed,
         }
         input_hashes = {
@@ -642,12 +749,15 @@ class FrameSampler:
             displacements = rng.normal(0.0, sigma, at.positions.shape)
             displacements[~core_mask] *= 0.15
             displacements, guard_scale = apply_displacement_guard(at, displacements, d_min_ref=d_ref)
+            displacements, e_scale = self._apply_foundation_energy_guard(at, displacements)
             at.positions += displacements
             label = f"rattle_{type_index:02d}"
             at.info["sample_type"] = "core_rattle"
             at.info["rattle_sigma"] = float(sigma)
             if guard_scale < 1.0 - 1e-6:
                 at.info["displacement_guard_scale"] = float(guard_scale)
+            if e_scale < 1.0 - 1e-6:
+                at.info["energy_guard_scale"] = float(e_scale)
         elif sample_type == "foundation_md_fps":
             rng = np.random.RandomState(base_seed + 2000 + int(type_index))
             if self.calc_foundation is not None:

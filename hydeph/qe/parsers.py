@@ -475,7 +475,7 @@ def parse_qe_band_gap(pw_out_path: str, target_spin_channel: Optional[int] = Non
                 chosen = ("down", 2, gap_d, homo_d, lumo_d, homo_b_d, lumo_b_d, ef_dw)
             elif up_ingap_lumo:
                 chosen = ("up", 1, gap_u, homo_u, lumo_u, homo_b_u, lumo_b_u, ef_up)
-            elif 0.05 < gap_d < gap_u:
+            elif 0.05 < gap_d and (gap_u <= 0.05 or gap_d < gap_u):
                 chosen = ("down", 2, gap_d, homo_d, lumo_d, homo_b_d, lumo_b_d, ef_dw)
             else:
                 chosen = ("up", 1, gap_u, homo_u, lumo_u, homo_b_u, lumo_b_u, ef_up)
@@ -769,33 +769,45 @@ def resolve_delta_scf_spec(
         else:
             tot_mag = valid_mag
 
-    n_occ_max = (nelec_total + abs(tot_mag)) // 2
+    n_up_elec = (nelec_total + tot_mag) // 2
+    n_dw_elec = (nelec_total - tot_mag) // 2
+    n_occ_max = max(n_up_elec, n_dw_elec)
+
     spin_chan = getattr(config, "delta_scf_spin_channel", None)
     homo_b = getattr(config, "delta_scf_homo_band", None)
     lumo_b = getattr(config, "delta_scf_lumo_band", None)
 
-    if gap_info is not None:
-        spin_chan = spin_chan or gap_info.get("spin_channel") or 2
-        homo_b = homo_b or gap_info.get("homo_band") or n_occ_max
-        lumo_b = lumo_b or gap_info.get("lumo_band") or (n_occ_max + 1)
-        nbnd = gap_info.get("nbnd") or max(homo_b + 1, lumo_b, n_occ_max) + 8
-    else:
-        spin_chan = spin_chan or 2
-        homo_b = homo_b or n_occ_max
-        lumo_b = lumo_b or (n_occ_max + 1)
-        nbnd = max(lumo_b, n_occ_max) + 8
+    if spin_chan is None and gap_info is not None:
+        spin_chan = gap_info.get("spin_channel")
+    if spin_chan is None:
+        spin_chan = 2 if n_dw_elec >= 1 else 1
+    spin_chan = int(spin_chan)
 
-    nbnd = max(nbnd, homo_b + 1, lumo_b, n_occ_max)
+    n_occ_chan = n_up_elec if spin_chan == 1 else n_dw_elec
+    gap_matches_spin = gap_info is not None and gap_info.get("spin_channel") == spin_chan
+
+    if gap_matches_spin:
+        homo_b = homo_b or gap_info.get("homo_band") or n_occ_chan
+        lumo_b = lumo_b or gap_info.get("lumo_band") or (n_occ_chan + 1)
+    else:
+        homo_b = homo_b or n_occ_chan
+        lumo_b = lumo_b or (n_occ_chan + 1)
 
     homo_deg = getattr(config, "delta_scf_homo_degeneracy", None)
-    if homo_deg is None and gap_info is not None:
+    if homo_deg is None and gap_matches_spin:
         homo_deg = gap_info.get("homo_degeneracy", 1)
     homo_deg = max(1, int(homo_deg or 1))
 
     lumo_deg = getattr(config, "delta_scf_lumo_degeneracy", None)
-    if lumo_deg is None and gap_info is not None:
+    if lumo_deg is None and gap_matches_spin:
         lumo_deg = gap_info.get("lumo_degeneracy", 1)
     lumo_deg = max(1, int(lumo_deg or 1))
+
+    nbnd_gap = gap_info.get("nbnd") if gap_info is not None else None
+    if nbnd_gap is not None:
+        nbnd = max(int(nbnd_gap), homo_b + 1, lumo_b + lumo_deg - 1, n_occ_max)
+    else:
+        nbnd = max(homo_b + 1, lumo_b + lumo_deg - 1, n_occ_max) + 8
 
     occ_up, occ_dw = build_delta_scf_occupations(
         nelec=nelec_total,

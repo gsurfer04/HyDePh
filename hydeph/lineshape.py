@@ -408,6 +408,30 @@ class _LayerCOMConstraint:
         }
 
 
+def attach_layer_com_constraint(
+    atoms: Atoms,
+    axes: Optional[Tuple[int, ...]] = None,
+    min_layers: int = 2,
+) -> Optional[_LayerCOMConstraint]:
+    """Attaches a per-layer mass-weighted COM constraint if ``atoms`` is a stacked 2D crystal."""
+    if len(atoms) == 0:
+        return None
+    layers, stack_ax = _detect_stacked_layers(atoms)
+    if len(layers) < min_layers or stack_ax is None:
+        return None
+    eff_axes = tuple(int(a) for a in axes) if axes is not None else tuple(i for i in (0, 1, 2) if i != stack_ax)
+    masses_c = atoms.get_masses()
+    ref_coms = [
+        np.sum(atoms.positions[idx] * masses_c[idx][:, None], axis=0) / max(1e-12, float(np.sum(masses_c[idx])))
+        for idx in layers
+    ]
+    constraint = _LayerCOMConstraint(layers, ref_coms, axes=eff_axes)
+    existing = list(getattr(atoms, "constraints", []) or [])
+    existing.append(constraint)
+    atoms.set_constraint(existing[0] if len(existing) == 1 else existing)
+    return constraint
+
+
 def _run_single_anharmonic_trajectory(
     at_start: Atoms,
     T: float,
@@ -441,22 +465,10 @@ def _run_single_anharmonic_trajectory(
     r_ref_nz = np.asarray(r_ref[core_idx], dtype=float) if use_core_force_gap else None
 
     at = at_start.copy()
-    constraints = []
     if planar_2d and len(at) > 0:
-        constraints.append(_PlanarOutOfPlaneConstraint(at.positions[:, 2]))
+        at.set_constraint(_PlanarOutOfPlaneConstraint(at.positions[:, 2]))
     if layer_com_axes and len(at) > 0:
-        layers, _ = _detect_stacked_layers(at)
-        if len(layers) >= 2:
-            masses_c = at.get_masses()
-            ref_coms = [
-                np.sum(at.positions[idx] * masses_c[idx][:, None], axis=0) / max(1e-12, float(np.sum(masses_c[idx])))
-                for idx in layers
-            ]
-            constraints.append(_LayerCOMConstraint(layers, ref_coms, axes=tuple(layer_com_axes)))
-    if len(constraints) == 1:
-        at.set_constraint(constraints[0])
-    elif len(constraints) > 1:
-        at.set_constraint(constraints)
+        attach_layer_com_constraint(at, axes=tuple(layer_com_axes))
     at.calc = calc_es if has_paired else calc_gs
     at_disp = None
     if not has_paired and not use_core_force_gap:
@@ -715,6 +727,18 @@ def embed_phonon_supercell(
         )
 
     logger.info(f"    [-] Relaxing large phonon supercell ({len(at_gs_large)} atoms) on hybrid potential...")
+    lcom_emb_cfg = getattr(config, "anharmonic_layer_com_constraint", "auto")
+    lcom_emb_str = "auto" if lcom_emb_cfg is True else ("none" if lcom_emb_cfg is False else str(lcom_emb_cfg).strip().lower())
+    emb_layer_lock = (
+        attach_layer_com_constraint(at_gs_large, axes=(0, 1, 2))
+        if lcom_emb_str in ("auto", "xy", "xyz")
+        else None
+    )
+    if emb_layer_lock is not None:
+        logger.info(
+            f"    [+] Layered crystal per-layer COM lock active during supercell relaxation "
+            f"({len(emb_layer_lock.layers)} sheets, axes=(0, 1, 2))."
+        )
     at_gs_large.calc = calc_gs
     opt = LBFGS(at_gs_large, logfile=None) if len(at_gs_large) > 400 else BFGS(at_gs_large, logfile=None)
     raw_fthr = float(getattr(config, "relax_forc_conv_thr", 1.0e-3))
@@ -722,6 +746,8 @@ def embed_phonon_supercell(
     fmax_thr = float(np.clip(raw_fthr * 25.711043, 0.01, 0.03))
     opt_steps = 200 if len(at_gs_large) > 400 else 100
     opt.run(fmax=fmax_thr, steps=opt_steps)
+    if emb_layer_lock is not None:
+        at_gs_large.set_constraint()
     e_large = at_gs_large.get_potential_energy()
     f_large_max = float(np.abs(at_gs_large.get_forces()).max())
     logger.info(f"    [+] Large phonon supercell relaxed: E = {e_large:.4f} eV, max |F| = {f_large_max:.4f} eV/A")
