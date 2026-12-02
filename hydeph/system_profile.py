@@ -271,8 +271,18 @@ def tile_bulk_hessian(
         ph = Phonons(pristine_uc, calc_bulk, supercell=bulk_rep, delta=float(delta), name=ph_name)
         ph.run()
         ph.read(acoustic=True)
-        fc = np.asarray(ph.get_force_constant(), dtype=float)
-        R_vecs = np.asarray(ph._lattice_vectors_array, dtype=int)
+        if hasattr(ph, "get_force_constants"):
+            fc_raw = np.asarray(ph.get_force_constants(), dtype=float)
+            n_uc_ph = len(pristine_uc)
+            n_cells = int(fc_raw.shape[2])
+            fc = np.transpose(fc_raw, (2, 0, 1, 3, 4)).reshape(n_cells, 3 * n_uc_ph, 3 * n_uc_ph)
+        else:
+            fc = np.asarray(ph.get_force_constant(), dtype=float)
+        if hasattr(ph, "get_lattice_vectors"):
+            R_vecs = np.asarray(ph.get_lattice_vectors(), dtype=int)
+        else:
+            raw_r = getattr(ph, "lattice_vectors_array", getattr(ph, "_lattice_vectors_array", None))
+            R_vecs = np.asarray(raw_r, dtype=int)
         if R_vecs.ndim == 2 and R_vecs.shape[0] == 3 and R_vecs.shape[1] != 3:
             R_vecs = R_vecs.T
         return fc, R_vecs

@@ -477,6 +477,20 @@ def _run_single_anharmonic_trajectory(
 
     rng = np.random.default_rng(seed) if seed is not None else np.random.default_rng()
 
+    def _zero_com_and_rotation() -> None:
+        if len(at) > 1:
+            try:
+                Stationary(at, preserve_temperature=True)
+            except RuntimeError:
+                Stationary(at, preserve_temperature=False)
+        elif len(at) == 1:
+            at.set_momenta(np.zeros_like(at.get_momenta()))
+        if len(at) > 2 and not np.any(at.pbc):
+            try:
+                ZeroRotation(at, preserve_temperature=True)
+            except RuntimeError:
+                ZeroRotation(at, preserve_temperature=False)
+
     t_equil_nvt = float(T)
     if n_therm > 0:
         try:
@@ -487,9 +501,7 @@ def _run_single_anharmonic_trajectory(
             from ase.md.velocitydistribution import MaxwellBoltzmannDistribution
 
             MaxwellBoltzmannDistribution(at, temperature_K=T, rng=rng)
-        Stationary(at)
-        if not np.any(at.pbc):
-            ZeroRotation(at)
+        _zero_com_and_rotation()
         dyn_therm = Langevin(
             at,
             dt_fs * units.fs,
@@ -508,9 +520,7 @@ def _run_single_anharmonic_trajectory(
         if t_therm_samples:
             t_equil_nvt = float(np.mean(t_therm_samples[-5:]))
 
-    Stationary(at)
-    if not np.any(at.pbc):
-        ZeroRotation(at)
+    _zero_com_and_rotation()
     if n_therm > 0 and use_core_force_gap:
         # Gentle thermal coupling keeps localized core modes canonically equilibrated across multi-ps MD.
         dyn = Langevin(
