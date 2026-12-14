@@ -154,6 +154,44 @@ def apply_displacement_guard(
     return disp * scale, float(scale)
 
 
+def _create_exploration_langevin(
+    atoms: Atoms,
+    dt_fs: float,
+    temperature_k: float,
+    vel_rng: np.random.RandomState,
+    dyn_rng: np.random.RandomState,
+):
+    """Initializes thermalized velocities and builds an ASE >=3.22..3.29+ compatible Langevin MD runner."""
+    from ase import units
+    from ase.md.langevin import Langevin
+    from ase.md.velocitydistribution import Stationary
+
+    try:
+        from ase.md.velocitydistribution import thermalize_momenta
+
+        thermalize_momenta(atoms, temperature_K=temperature_k, rng=vel_rng)
+    except (ImportError, TypeError):
+        from ase.md.velocitydistribution import MaxwellBoltzmannDistribution
+
+        MaxwellBoltzmannDistribution(atoms, temperature_K=temperature_k, rng=vel_rng)
+
+    if len(atoms) > 1:
+        try:
+            Stationary(atoms, preserve_temperature=True)
+        except RuntimeError:
+            Stationary(atoms, preserve_temperature=False)
+
+    return Langevin(
+        atoms,
+        dt_fs * units.fs,
+        temperature_K=temperature_k,
+        friction=0.01 / units.fs,
+        fixcm=False,
+        logfile=None,
+        rng=dyn_rng,
+    )
+
+
 class FrameSampler:
     """Samples candidate defect supercells across Franck-Condon, rattling, and MD spaces."""
 
@@ -475,10 +513,6 @@ class FrameSampler:
         scratch_dir = os.path.join(self.config.workspace_dir, "sampler_md")
         os.makedirs(scratch_dir, exist_ok=True)
 
-        from ase.md.langevin import Langevin
-        from ase.md.velocitydistribution import MaxwellBoltzmannDistribution
-        from ase import units
-
         n_es_select = (n_select // 2) if (at_es is not None and n_select >= 2) else 0
         n_gs_select = n_select - n_es_select
 
@@ -500,14 +534,12 @@ class FrameSampler:
             at = clean_candidate_atoms(init_atoms)
             at.calc = self.calc_foundation
             temp_k = self.config.md_temp_exploration
-            MaxwellBoltzmannDistribution(at, temperature_K=temp_k, rng=np.random.RandomState(seed))
-            dyn = Langevin(
+            dyn = _create_exploration_langevin(
                 at,
-                dt_fs * units.fs,
-                temperature_K=temp_k,
-                friction=0.01 / units.fs,
-                logfile=None,
-                rng=np.random.RandomState(seed + 1),
+                dt_fs=dt_fs,
+                temperature_k=temp_k,
+                vel_rng=np.random.RandomState(seed),
+                dyn_rng=np.random.RandomState(seed + 1),
             )
 
             traj_file = os.path.join(scratch_dir, traj_fname)
@@ -761,20 +793,14 @@ class FrameSampler:
         elif sample_type == "foundation_md_fps":
             rng = np.random.RandomState(base_seed + 2000 + int(type_index))
             if self.calc_foundation is not None:
-                from ase.md.langevin import Langevin
-                from ase.md.velocitydistribution import MaxwellBoltzmannDistribution
-                from ase import units
-
                 at.calc = self.calc_foundation
                 temp_k = self.config.md_temp_exploration
-                MaxwellBoltzmannDistribution(at, temperature_K=temp_k, rng=rng)
-                dyn = Langevin(
+                dyn = _create_exploration_langevin(
                     at,
-                    1.0 * units.fs,
-                    temperature_K=temp_k,
-                    friction=0.01 / units.fs,
-                    logfile=None,
-                    rng=rng,
+                    dt_fs=1.0,
+                    temperature_k=temp_k,
+                    vel_rng=rng,
+                    dyn_rng=rng,
                 )
                 dyn.run(100)
                 at = clean_candidate_atoms(at)

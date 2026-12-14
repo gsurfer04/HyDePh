@@ -466,15 +466,16 @@ def test_cc_paired_potential_surface_zpl(tmp_path):
         calc_delta=OffsetHarmonic(shift=at_gs.positions, offset=0.0),
         energy_offset_per_atom=0.0,
     )
-    # Use small parabolic minimum aligned at at_es on calc_es so Delta E_rel,ES > 0.005 eV
+    # Delta shifts harmonic minimum from at_gs to at_es while adding +1.8 eV excitation offset
     class EsShiftCalc(Calculator):
         implemented_properties = ["energy", "forces"]
 
         def calculate(self, atoms=None, properties=("energy", "forces"), system_changes=all_changes):
             super().calculate(atoms, properties, system_changes)
-            d = atoms.positions - at_es.positions
-            self.results["energy"] = float(4.0 * np.sum(d ** 2) + 1.8)
-            self.results["forces"] = -8.0 * d
+            d_es = atoms.positions - at_es.positions
+            d_gs = atoms.positions - at_gs.positions
+            self.results["energy"] = float(4.0 * np.sum(d_es ** 2) - 4.0 * np.sum(d_gs ** 2) + 1.8)
+            self.results["forces"] = -8.0 * (d_es - d_gs)
 
     h_es = HybridDefectCalculator(calc_base=base, calc_delta=EsShiftCalc(), energy_offset_per_atom=0.0)
 

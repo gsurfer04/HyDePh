@@ -3,6 +3,7 @@
 import json
 from unittest.mock import patch
 import numpy as np
+import pytest
 from ase import Atoms
 from ase.calculators.calculator import Calculator, all_changes
 
@@ -30,6 +31,8 @@ class MockGoldenCalc(Calculator):
         self.results["forces"] = forces
 
 
+@pytest.mark.filterwarnings("ignore:Auto-derived ZPL energy:UserWarning")
+@pytest.mark.filterwarnings("ignore:Excited-state potential energy surface evaluated with calc_es:UserWarning")
 def test_golden_end_to_end_pipeline(tmp_path):
     """Executes Stages 1-6 end-to-end on a minimal 2-atom system and verifies all artifacts."""
     ws = tmp_path / "ws_golden"

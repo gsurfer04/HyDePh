@@ -5,6 +5,25 @@ All notable changes to HyDePh will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.13.0] - 2026-12-14
+
+### Added
+- **GPU GPUMD Additive `"sum"` Anharmonic MD Backend (`hydeph/config.py`, `hydeph/lineshape.py`, `tests/test_gpumd_md_backend.py`)**:
+  - Added `anharmonic_md_backend` (`"auto"`, `"gpumd"`, `"cpu"`) and `gpumd_executable` support (`resolve_gpumd_sum_executable`, `_gpumd_supports_sum_mode`, `_run_gpumd_anharmonic_trajectory`) to propagate `V_base + Delta_NEP` trajectories natively on GPU via GPUMD `dump_observer sum`.
+  - Added GPU `add_spring ghost_com` per-layer center-of-mass locking for stacked 2D/vdW crystals (`anharmonic_layer_com_constraint`) plus per-trajectory subprocess timeouts and retry handling.
+- **5-System Color-Center Benchmark Suite (`docs/COLOR_CENTER_TESTS.md`)**:
+  - Completed end-to-end validation across Diamond $\mathrm{SiV}^-$, $\mathrm{MgO}$ $F^0$, h-BN $V_{\mathrm{B}}^-$, 4H-SiC $\mathrm{V}^{4+}$ ($3d^1$), and polar wurtzite $\mathrm{AlN}$ $V_{\mathrm{N}}^0$.
+
+### Changed
+- **Adaptive $\Delta$-NEP Training Profile & QC Gates (`hydeph/config.py`, `hydeph/delta_trainer.py`, `tests/test_qc_and_committee.py`)**:
+  - Added dataset-driven heuristics for `nep_lambda_e`, regularization, cutoffs, population size, and `nep_fc_endpoint_weight`, alongside per-atom Franck-Condon path QC gating.
+
+### Fixed
+- **Jahn-Teller & Crystal-Field $\Delta\text{SCF}$ Band Selection (`hydeph/qe/parsers.py`, `hydeph/qe/runner.py`, `hydeph/qe/io.py`, `hydeph/defect_builder.py`, `tests/test_delta_scf_spec.py`)**:
+  - Added `_find_sub_homo_defect_transition` and `_find_super_lumo_defect_transition` in `parse_qe_band_gap` to resolve optical transitions across JT-split manifolds (e.g., $\mathrm{SiV}^-$ and 4H-SiC $\mathrm{V}^{4+}$), `ground_state_jahn_teller_distortion` pre-nudging, and conservative `from_input` retry mixing (`local-TF`, `mixing_beta=0.08`, `mixing_ndim=12`).
+- **ASE `3.29` & Test Warning Cleanups (`hydeph/frame_sampler.py`, `tests/test_cumulant_anharmonic.py`, `tests/test_golden_end_to_end.py`)**:
+  - Extracted `_create_exploration_langevin` using `thermalize_momenta` (with `MaxwellBoltzmannDistribution` fallback for ASE `<3.29`), `Stationary`, and `fixcm=False`; aligned `EsShiftCalc` minimum to `at_es` and marked mock golden-test `UserWarning`s so all `260` tests pass warning-free.
+
 ## [0.12.1] - 2026-12-02
 
 ### Added
