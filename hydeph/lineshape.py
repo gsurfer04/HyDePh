@@ -6,8 +6,11 @@ import os
 import csv
 import json
 import time
+import shutil
 import hashlib
 import logging
+import tempfile
+import subprocess
 import multiprocessing
 from concurrent.futures import ProcessPoolExecutor
 from typing import Optional, Dict, Any, Tuple, List
@@ -241,6 +244,267 @@ def _extract_hybrid_calc_spec(calc: Any) -> Optional[Dict[str, Any]]:
         "delta_pot_paths": delta_paths,
         "energy_offset_per_atom": float(getattr(calc, "energy_offset_per_atom", 0.0)),
     }
+
+
+_GPUMD_SUM_CAPABILITY_CACHE: Dict[str, bool] = {}
+
+
+def _gpumd_supports_sum_mode(executable: str) -> bool:
+    """Returns True if the gpumd binary supports additive multi-NEP sum mode via dump_observer sum."""
+    cached = _GPUMD_SUM_CAPABILITY_CACHE.get(executable)
+    if cached is not None:
+        return cached
+    try:
+        with open(executable, "rb") as fh:
+            data = fh.read()
+        supported = (b"use the sum of potentials" in data) or (b"multiple_potentials_mode" in data)
+    except OSError:
+        supported = False
+    _GPUMD_SUM_CAPABILITY_CACHE[executable] = supported
+    return supported
+
+
+def resolve_gpumd_sum_executable(config: Optional[Any] = None) -> Optional[str]:
+    """Resolves a gpumd executable that supports additive Delta-NEP ('dump_observer sum')."""
+    candidates: List[str] = []
+    cfg_exec = getattr(config, "gpumd_executable", None) if config is not None else None
+    if cfg_exec:
+        candidates.append(str(cfg_exec))
+    for env_key in ("HYDEPH_GPUMD_EXECUTABLE", "GPUMD_EXECUTABLE"):
+        env_val = os.environ.get(env_key)
+        if env_val:
+            candidates.append(env_val)
+    home_gpumd = os.path.expanduser("~/GPUMD/src/gpumd")
+    if home_gpumd:
+        candidates.append(home_gpumd)
+    which_gpumd = shutil.which("gpumd")
+    if which_gpumd:
+        candidates.append(which_gpumd)
+
+    seen: set = set()
+    for cand in candidates:
+        resolved = os.path.abspath(os.path.expanduser(cand))
+        if resolved in seen:
+            continue
+        seen.add(resolved)
+        if os.path.isfile(resolved) and os.access(resolved, os.X_OK) and _gpumd_supports_sum_mode(resolved):
+            return resolved
+    return None
+
+
+def _write_gpumd_model_xyz(
+    path: str,
+    atoms: Atoms,
+    tracked_mask: np.ndarray,
+    layer_ids: Optional[np.ndarray] = None,
+) -> None:
+    """Writes a GPUMD model.xyz with group=1 on tracked atoms and optional layer IDs in group method 1."""
+    cell = np.asarray(atoms.get_cell(), dtype=float)
+    lattice_str = " ".join(f"{v:.12g}" for v in cell.reshape(-1))
+    pbc_str = " ".join("T" if flag else "F" for flag in atoms.get_pbc())
+    symbols = atoms.get_chemical_symbols()
+    pos = np.asarray(atoms.get_positions(), dtype=float)
+    groups = np.asarray(tracked_mask, dtype=int)
+    has_layers = layer_ids is not None and len(layer_ids) == len(atoms)
+    n_grp_cols = 2 if has_layers else 1
+    with open(path, "w", encoding="utf-8", newline="\n") as fh:
+        fh.write(f"{len(atoms)}\n")
+        fh.write(
+            f'pbc="{pbc_str}" Lattice="{lattice_str}" '
+            f"Properties=species:S:1:pos:R:3:group:I:{n_grp_cols}\n"
+        )
+        if has_layers:
+            for sym, (x, y, z), grp, lid in zip(symbols, pos, groups, np.asarray(layer_ids, dtype=int)):
+                fh.write(f"{sym} {x:.12f} {y:.12f} {z:.12f} {int(grp)} {int(lid)}\n")
+        else:
+            for sym, (x, y, z), grp in zip(symbols, pos, groups):
+                fh.write(f"{sym} {x:.12f} {y:.12f} {z:.12f} {int(grp)}\n")
+
+
+def _parse_gpumd_tracked_xyz(xyz_path: str, n_tracked: int) -> Tuple[np.ndarray, np.ndarray]:
+    """Parses positions (A) and velocities (A/fs) for tracked atoms from GPUMD dump_xyz output."""
+    pos_frames: List[np.ndarray] = []
+    vel_frames: List[np.ndarray] = []
+    with open(xyz_path, "r", encoding="utf-8") as fh:
+        while True:
+            n_line = fh.readline()
+            if not n_line:
+                break
+            n_str = n_line.strip()
+            if not n_str:
+                continue
+            n_atoms = int(n_str)
+            if n_atoms != n_tracked:
+                raise RuntimeError(
+                    f"GPUMD tracked.xyz atom count mismatch: expected {n_tracked}, got {n_atoms}."
+                )
+            _header = fh.readline()
+            frame_pos = np.empty((n_tracked, 3), dtype=float)
+            frame_vel = np.empty((n_tracked, 3), dtype=float)
+            for idx in range(n_tracked):
+                parts = fh.readline().split()
+                frame_pos[idx, 0] = float(parts[1])
+                frame_pos[idx, 1] = float(parts[2])
+                frame_pos[idx, 2] = float(parts[3])
+                frame_vel[idx, 0] = float(parts[4])
+                frame_vel[idx, 1] = float(parts[5])
+                frame_vel[idx, 2] = float(parts[6])
+            pos_frames.append(frame_pos)
+            vel_frames.append(frame_vel)
+    if not pos_frames:
+        raise RuntimeError(f"No trajectory frames parsed from {xyz_path}.")
+    return np.asarray(pos_frames, dtype=float), np.asarray(vel_frames, dtype=float)
+
+
+def _run_gpumd_anharmonic_trajectory(
+    gpumd_bin: str,
+    pot_base_path: str,
+    pot_delta_path: str,
+    at_start: Atoms,
+    T: float,
+    dt_fs: float,
+    n_therm: int,
+    n_steps: int,
+    u_opt: np.ndarray,
+    f_core: np.ndarray,
+    r_ref: np.ndarray,
+    seed: int,
+    sample_interval: int = 2,
+    layer_groups: Optional[List[np.ndarray]] = None,
+    layer_com_axes: Optional[Tuple[int, ...]] = None,
+) -> Tuple[np.ndarray, np.ndarray, float]:
+    """Runs one NVT->production MD trajectory natively on GPU using patched GPUMD sum mode."""
+    from ase import units
+
+    core_mask = np.linalg.norm(f_core, axis=1) > 1e-12
+    uopt_mask = np.linalg.norm(u_opt, axis=1) > 1e-12
+    tracked_mask = core_mask | uopt_mask
+    tracked_idx = np.flatnonzero(tracked_mask)
+    if len(tracked_idx) == 0:
+        raise RuntimeError("No tracked core or optical-mode atoms for GPUMD trajectory.")
+
+    core_local_mask = core_mask[tracked_idx]
+    f_core_nz = np.asarray(f_core[tracked_idx][core_local_mask], dtype=float)
+    r_ref_nz = np.asarray(r_ref[tracked_idx][core_local_mask], dtype=float)
+    u_opt_tracked = np.asarray(u_opt[tracked_idx], dtype=float)
+
+    t_safe = max(0.1, float(T))
+    seed_pos = max(1, int(abs(seed)) % 2147483647)
+    tau_therm = max(10.0, 100.0 / max(1e-6, float(dt_fs)))
+    tau_prod = max(100.0, 2000.0 / max(1e-6, float(dt_fs)))
+
+    layer_ids: Optional[np.ndarray] = None
+    spring_run1: List[str] = []
+    spring_run2: List[str] = []
+    if layer_groups and layer_com_axes:
+        layer_ids = np.zeros(len(at_start), dtype=int)
+        masses = np.asarray(at_start.get_masses(), dtype=float)
+        omega_com_fs = min(0.35 / max(1.0, float(dt_fs)), 0.220 / HBAR_EV_FS)
+        ev_per_amu_a2_to_fs2 = 9.648533212331001e-3
+        ax_set = set(int(a) for a in layer_com_axes)
+        for lid, idx_arr in enumerate(layer_groups):
+            idx_np = np.asarray(idx_arr, dtype=int)
+            layer_ids[idx_np] = lid
+            m_sheet = float(np.sum(masses[idx_np]))
+            k_sheet = m_sheet * (omega_com_fs ** 2) / ev_per_amu_a2_to_fs2
+            kx = k_sheet if 0 in ax_set else 0.0
+            ky = k_sheet if 1 in ax_set else 0.0
+            kz = k_sheet if 2 in ax_set else 0.0
+            base_cmd = f"add_spring ghost_com 1 {lid} 0 0 0 decouple {kx:.6g} {ky:.6g} {kz:.6g} 0 0 0"
+            spring_run1.append(base_cmd)
+            spring_run2.append(f"{base_cmd} continue 0")
+
+    run_lines = [
+        f"potential {os.path.abspath(pot_base_path)}",
+        f"potential {os.path.abspath(pot_delta_path)}",
+        f"velocity {t_safe:.6g} seed {seed_pos}",
+        f"time_step {float(dt_fs):.6g}",
+    ]
+    if n_therm > 0:
+        n_therm_int = int(n_therm)
+        run_lines.extend([
+            f"ensemble nvt_lan {t_safe:.6g} {t_safe:.6g} {tau_therm:.6g}",
+            "correct_velocity 100",
+            f"dump_observer sum {n_therm_int} {n_therm_int} 0 0",
+            *spring_run1,
+            f"run {n_therm_int}",
+            f"ensemble nvt_lan {t_safe:.6g} {t_safe:.6g} {tau_prod:.6g}",
+            "correct_velocity 100",
+        ])
+        active_spring_run2 = spring_run2
+    else:
+        run_lines.append("ensemble nve")
+        active_spring_run2 = spring_run1
+
+    n_steps_int = int(n_steps)
+    run_lines.extend([
+        f"dump_observer sum {n_steps_int} {n_steps_int} 0 0",
+        f"dump_thermo {int(sample_interval)}",
+        f"dump_xyz {int(sample_interval)} tracked.xyz group 0 1 velocity",
+        *active_spring_run2,
+        f"run {n_steps_int}",
+    ])
+
+    traj_timeout_s = max(180.0, 0.2 * float(max(1, n_therm + n_steps)))
+    last_err: Optional[str] = None
+    for attempt in range(2):
+        with tempfile.TemporaryDirectory(prefix="hydeph_gpumd_md_") as tmp_dir:
+            _write_gpumd_model_xyz(
+                os.path.join(tmp_dir, "model.xyz"), at_start, tracked_mask, layer_ids=layer_ids
+            )
+            with open(os.path.join(tmp_dir, "run.in"), "w", encoding="utf-8", newline="\n") as fh:
+                fh.write("\n".join(run_lines) + "\n")
+
+            try:
+                proc = subprocess.run(
+                    [gpumd_bin],
+                    cwd=tmp_dir,
+                    capture_output=True,
+                    text=True,
+                    timeout=traj_timeout_s,
+                    check=False,
+                )
+            except subprocess.TimeoutExpired:
+                last_err = f"GPUMD timed out after {traj_timeout_s:.0f} s (attempt {attempt + 1}/2)"
+                logger.warning(f"    [!] {last_err}; retrying trajectory on GPU...")
+                continue
+
+            if proc.returncode != 0:
+                err_tail = (proc.stderr or proc.stdout or "")[-600:]
+                raise RuntimeError(
+                    f"GPUMD exited with code {proc.returncode}: {err_tail.strip()}"
+                )
+
+            pos_frames, vel_frames = _parse_gpumd_tracked_xyz(
+                os.path.join(tmp_dir, "tracked.xyz"), len(tracked_idx)
+            )
+            thermo_path = os.path.join(tmp_dir, "thermo.out")
+            t_equil = float(T)
+            if os.path.isfile(thermo_path):
+                thermo = np.loadtxt(thermo_path)
+                if thermo.size > 0:
+                    t_equil = float(np.mean(thermo[:, 0] if thermo.ndim == 2 else thermo[0]))
+            break
+    else:
+        raise RuntimeError(last_err or "GPUMD trajectory failed after retries.")
+
+    vel_ase = vel_frames / float(units.fs)
+    v_opt_series = np.einsum("fij,ij->f", vel_ase, u_opt_tracked)
+
+    cell = np.asarray(at_start.get_cell(), dtype=float)
+    pbc = np.asarray(at_start.get_pbc(), dtype=bool)
+    diff = pos_frames[:, core_local_mask, :] - r_ref_nz[None, :, :]
+    if np.any(pbc):
+        inv_cell = np.linalg.inv(cell)
+        frac = np.einsum("fni,ij->fnj", diff, inv_cell)
+        for ax in range(3):
+            if pbc[ax]:
+                frac[:, :, ax] -= np.round(frac[:, :, ax])
+        disp = np.einsum("fnj,jk->fnk", frac, cell)
+    else:
+        disp = diff
+    du_series = -np.einsum("ni,fni->f", f_core_nz, disp) * 1000.0
+    return np.asarray(du_series, dtype=float), np.asarray(v_opt_series, dtype=float), t_equil
 
 
 class _PlanarOutOfPlaneConstraint:
@@ -1955,6 +2219,7 @@ class LineshapeEngine:
         at_start_bare = (at_es_eq if has_paired else at_gs_eq).copy()
         at_start_bare.calc = None
 
+        stacked_layers: List[np.ndarray] = []
         layer_com_axes = None
         lcom_cfg = getattr(self.config, "anharmonic_layer_com_constraint", "auto")
         lcom_str = "xy" if lcom_cfg is True else ("none" if lcom_cfg is False else str(lcom_cfg).strip().lower())
@@ -1971,13 +2236,89 @@ class LineshapeEngine:
                 )
 
         use_parallel = bool(getattr(self.config, "parallel_hessian", True)) and n_trajectories > 1
-        gs_spec = _extract_hybrid_calc_spec(self.calc) if use_parallel else None
-        es_spec = _extract_hybrid_calc_spec(calc_es_opt) if (use_parallel and has_paired) else None
+        gs_spec = _extract_hybrid_calc_spec(self.calc)
+        es_spec = _extract_hybrid_calc_spec(calc_es_opt) if has_paired else None
+        active_spec = es_spec if has_paired else gs_spec
         can_parallel = use_parallel and gs_spec is not None and (not has_paired or es_spec is not None)
+
+        md_backend = str(getattr(self.config, "anharmonic_md_backend", "auto")).strip().lower()
+        gpumd_bin = resolve_gpumd_sum_executable(self.config) if md_backend in ("auto", "gpumd") else None
+        can_gpumd = (
+            gpumd_bin is not None
+            and f_core_pass is not None
+            and r_ref_pass is not None
+            and not planar_2d
+            and active_spec is not None
+            and bool(active_spec.get("foundation_pot_path"))
+            and len(active_spec.get("delta_pot_paths") or []) == 1
+        )
+        if md_backend == "gpumd" and not can_gpumd:
+            raise RuntimeError(
+                "anharmonic_md_backend='gpumd' requested, but requirements are not met "
+                "(requires patched gpumd with dump_observer sum, single-delta HybridDefectCalculator "
+                "with NEP foundation, core-force gap mode, and no planar 2D ASE constraint)."
+            )
+
+        md_results_by_T: Dict[float, Tuple[List[np.ndarray], List[np.ndarray], float, float]] = {}
+        gpumd_succeeded = False
+        if can_gpumd:
+            pot_base_path = str(active_spec["foundation_pot_path"])
+            pot_delta_path = str(active_spec["delta_pot_paths"][0])
+            layer_desc = (
+                f" + {len(stacked_layers)}-layer COM ghost_com springs (axes={layer_com_axes})"
+                if (stacked_layers and layer_com_axes)
+                else ""
+            )
+            logger.info(
+                f"    [+] Using GPU GPUMD additive Delta-NEP backend ({gpumd_bin}{layer_desc}) for "
+                f"{len(self.config.temperatures) * n_trajectories} trajectories "
+                f"({len(self.config.temperatures)} temperatures x {n_trajectories})."
+            )
+            try:
+                for T in self.config.temperatures:
+                    t_md0 = time.time()
+                    du_series_list: List[np.ndarray] = []
+                    v_opt_series_list: List[np.ndarray] = []
+                    t_eq_list: List[float] = []
+                    for traj_idx in range(n_trajectories):
+                        du_arr, v_opt_arr, t_eq = _run_gpumd_anharmonic_trajectory(
+                            gpumd_bin=gpumd_bin,
+                            pot_base_path=pot_base_path,
+                            pot_delta_path=pot_delta_path,
+                            at_start=at_start_bare,
+                            T=float(T),
+                            dt_fs=dt_fs,
+                            n_therm=n_therm,
+                            n_steps=n_steps,
+                            u_opt=u_opt,
+                            f_core=f_core_pass,
+                            r_ref=r_ref_pass,
+                            seed=int(round(T * 100.0)) * 1000 + traj_idx + 1,
+                            layer_groups=stacked_layers if layer_com_axes else None,
+                            layer_com_axes=layer_com_axes,
+                        )
+                        du_series_list.append(du_arr)
+                        v_opt_series_list.append(v_opt_arr)
+                        t_eq_list.append(t_eq)
+                    t_elapsed = time.time() - t_md0
+                    t_equil_val = float(np.mean(t_eq_list)) if t_eq_list else float(T)
+                    md_results_by_T[T] = (du_series_list, v_opt_series_list, t_equil_val, t_elapsed)
+                    logger.info(
+                        f"    [MD T = {T:g} K] GPU GPUMD completed {n_trajectories} trajectories "
+                        f"in {t_elapsed:.1f} s (T_equil = {t_equil_val:.1f} K)"
+                    )
+                gpumd_succeeded = True
+            except Exception as exc:
+                if md_backend == "gpumd":
+                    raise
+                logger.warning(
+                    f"    [!] GPU GPUMD anharmonic MD failed ({exc}); falling back to CPU CPUNEP backend."
+                )
+                md_results_by_T.clear()
 
         executor = None
         total_md_tasks = len(self.config.temperatures) * n_trajectories
-        if can_parallel:
+        if not gpumd_succeeded and can_parallel:
             max_cfg = getattr(self.config, "parallel_hessian_workers", None) or os.cpu_count() or 4
             n_workers = max(1, min(int(max_cfg), total_md_tasks, os.cpu_count() or 1))
             if n_workers > 1:
@@ -1993,9 +2334,10 @@ class LineshapeEngine:
                     f"{total_md_tasks} total trajectories ({len(self.config.temperatures)} temperatures x {n_trajectories})."
                 )
 
-        md_results_by_T: Dict[float, Tuple[List[np.ndarray], List[np.ndarray], float, float]] = {}
         try:
-            if executor is not None:
+            if gpumd_succeeded:
+                pass
+            elif executor is not None:
                 t_md_all0 = time.time()
                 for T in self.config.temperatures:
                     logger.info(

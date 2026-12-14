@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import json
 import glob
 import time
 import shutil
@@ -252,6 +253,8 @@ class QERunner:
         occupations_mode: Optional[str] = None,
         constrained_occupations: Optional[Union[List[List[float]], Tuple[List[float], ...]]] = None,
         calculation: Optional[str] = None,
+        smearing: Optional[str] = None,
+        degauss: Optional[float] = None,
     ) -> Atoms:
         """Executes or reuses a Quantum ESPRESSO BFGS geometry relaxation calculation.
         
@@ -308,6 +311,8 @@ class QERunner:
             nspin=nspin,
             occupations_mode=occupations_mode,
             constrained_occupations=constrained_occupations,
+            smearing=smearing,
+            degauss=degauss,
         )
 
         cmd_args = build_qe_command(
@@ -450,9 +455,30 @@ class QERunner:
         pw_out_es = os.path.join(calc_dir, "pw.out")
         if os.path.isfile(pw_out_es):
             try:
+                target_sc = getattr(self.config, "delta_scf_spin_channel", None)
+                exp_homo = getattr(self.config, "delta_scf_homo_band", None)
+                exp_lumo = getattr(self.config, "delta_scf_lumo_band", None)
+                if exp_homo is None or exp_lumo is None or target_sc is None:
+                    ws_cand = os.path.dirname(os.path.dirname(calc_dir))
+                    for spath in (
+                        os.path.join(ws_cand, "delta_scf_spec.json"),
+                        os.path.join(getattr(self.config, "workspace_dir", ""), "delta_scf_spec.json"),
+                    ):
+                        if spath and os.path.isfile(spath):
+                            with open(spath, "r", encoding="utf-8") as sf:
+                                spec_d = json.load(sf)
+                            if target_sc is None:
+                                target_sc = spec_d.get("spin_channel")
+                            if exp_homo is None:
+                                exp_homo = spec_d.get("homo_band")
+                            if exp_lumo is None:
+                                exp_lumo = spec_d.get("lumo_band")
+                            break
                 gap_res = parse_qe_band_gap(
                     pw_out_es,
-                    target_spin_channel=getattr(self.config, "delta_scf_spin_channel", None),
+                    target_spin_channel=target_sc,
+                    expected_homo_band=exp_homo,
+                    expected_lumo_band=exp_lumo,
                 )
                 if gap_res and gap_res.get("gap_eV") is not None:
                     at_lab.info["hole_electron_gap_eV"] = float(gap_res["gap_eV"])
@@ -1262,7 +1288,7 @@ if sp_up_m and sp_dw_m:
 
     def _deg(bands, hb, lb):
         dl, dh = 1, 1
-        if bands and lb is not None and lb <= len(bands):
+        if bands and lb is not None and 1 <= lb <= len(bands):
             le = bands[lb - 1]
             while (lb - 1 + dl) < len(bands) and abs(bands[lb - 1 + dl] - le) < 0.005:
                 dl += 1
@@ -1272,8 +1298,47 @@ if sp_up_m and sp_dw_m:
                 dh += 1
         return dh, dl
 
-    dhu, dlu = _deg(u_bands, hbu, lbu)
-    dhd, dld = _deg(d_bands, hbd, lbd)
+    def _find_sub_homo(chan_b, other_b, n_occ_c, lb_c, lumo_o, gap_o):
+        if n_occ_c is None or lb_c is None or n_occ_c < 2 or lb_c > len(chan_b):
+            return None
+        le = chan_b[lb_c - 1]
+        gnom = le - chan_b[n_occ_c - 1]
+        if gnom >= 0.35:
+            return None
+        if lumo_o is not None and le > lumo_o - 0.50:
+            return None
+        if gap_o is not None and gap_o <= gnom + 0.30:
+            return None
+        cands = []
+        for b in range(n_occ_c - 1, max(1, n_occ_c - 12) - 1, -1):
+            gb = le - chan_b[b - 1]
+            if gb < 0.40:
+                continue
+            if gap_o is not None and gb >= gap_o - 0.25:
+                continue
+            cands.append(b)
+        if not cands:
+            return None
+        if other_b and len(other_b) >= n_occ_c:
+            vb_lo = max(0, n_occ_c - 15)
+            vb_hi = max(vb_lo + 1, n_occ_c - 5)
+            vbs = sorted(abs(chan_b[k] - other_b[k]) for k in range(vb_lo, min(vb_hi, len(chan_b), len(other_b))))
+            med = vbs[len(vbs) // 2] if vbs else 0.01
+            thr = max(0.08, 2.5 * med)
+            ss = [b for b in cands if b <= len(other_b) and abs(chan_b[b - 1] - other_b[b - 1]) >= thr]
+            if ss:
+                return ss[0]
+        return cands[0]
+
+    if exp_homo is None and exp_lumo is None:
+        if exp_spin in (None, 2) and gap_d is not None:
+            sd = _find_sub_homo(d_bands, u_bands, hbd, lbd, lu, gap_u)
+            if sd is not None:
+                hbd, hd, gap_d = sd, d_bands[sd - 1], ld - d_bands[sd - 1]
+        if exp_spin in (None, 1) and gap_u is not None:
+            su = _find_sub_homo(u_bands, d_bands, hbu, lbu, ld, gap_d)
+            if su is not None:
+                hbu, hu, gap_u = su, u_bands[su - 1], lu - u_bands[su - 1]
 
     if spin_chan is None:
         if gap_d is not None and gap_u is not None:
@@ -1295,11 +1360,13 @@ if sp_up_m and sp_dw_m:
     if spin_chan == 1 and hbu is not None and lbu is not None:
         homo_b = homo_b or hbu
         lumo_b = lumo_b or lbu
+        dhu, dlu = _deg(u_bands, homo_b, lumo_b)
         homo_deg = exp_hdeg or dhu
         lumo_deg = exp_ldeg or dlu
     elif spin_chan == 2 and hbd is not None and lbd is not None:
         homo_b = homo_b or hbd
         lumo_b = lumo_b or lbd
+        dhd, dld = _deg(d_bands, homo_b, lumo_b)
         homo_deg = exp_hdeg or dhd
         lumo_deg = exp_ldeg or dld
 

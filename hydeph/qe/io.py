@@ -148,6 +148,8 @@ def write_qe_input(
     nspin: Optional[int] = None,
     occupations_mode: Optional[str] = None,
     constrained_occupations: Optional[Union[List[List[float]], Tuple[List[float], ...]]] = None,
+    smearing: Optional[str] = None,
+    degauss: Optional[float] = None,
 ):
     """Writes a Quantum ESPRESSO `pw.x` input card.
     
@@ -305,9 +307,9 @@ def write_qe_input(
     elif occ_mode == "fixed":
         occ_lines = "  occupations = 'fixed'"
     elif occ_mode == "smearing":
-        smearing = getattr(config, "smearing", "gaussian")
-        degauss = getattr(config, "degauss", 0.005)
-        occ_lines = f"  occupations = 'smearing',\n  smearing = '{smearing}',\n  degauss = {degauss}"
+        smearing_val = smearing if smearing is not None else getattr(config, "smearing", "gaussian")
+        degauss_val = float(degauss) if degauss is not None else float(getattr(config, "degauss", 0.005))
+        occ_lines = f"  occupations = 'smearing',\n  smearing = '{smearing_val}',\n  degauss = {degauss_val}"
     else:
         raise ValueError(f"Unsupported occupations_mode: '{occ_mode}'. Must be 'fixed', 'smearing', or 'from_input'.")
 
@@ -319,21 +321,29 @@ def write_qe_input(
         conv_thr = f"{target_conv:.1e}".replace("e", "d")
 
     diagonalization = config.diagonalization
-    mixing_ndim = config.mixing_ndim
+    mixing_ndim = int(config.mixing_ndim)
     base_mixing_beta = config.mixing_beta
-    mixing_beta = 0.2 if retry else base_mixing_beta
-    if occupations_mode == "from_input":
-        mixing_beta = min(mixing_beta, 0.20 if len(atoms) < 100 else 0.15)
-    elif len(atoms) > 100 and mixing_beta > 0.25:
-        mixing_beta = 0.20
+    if retry and occ_mode == "from_input":
+        mixing_beta = min(float(base_mixing_beta), 0.08)
+        eff_mixing_ndim = max(mixing_ndim, 12)
+    else:
+        mixing_beta = 0.2 if retry else base_mixing_beta
+        if occ_mode == "from_input":
+            mixing_beta = min(mixing_beta, 0.20 if len(atoms) < 100 else 0.15)
+        elif len(atoms) > 100 and mixing_beta > 0.25:
+            mixing_beta = 0.20
+        eff_mixing_ndim = mixing_ndim
     david_ndim = getattr(config, "diago_david_ndim", 2)
     david_line = f"\n  diago_david_ndim = {int(david_ndim)}," if (diagonalization.startswith("david") and david_ndim) else ""
     nbnd_line = f"\n  nbnd = {eff_nbnd}," if eff_nbnd is not None else ""
     mix_mode = getattr(config, "mixing_mode", None)
+    if retry and occ_mode == "from_input" and not mix_mode:
+        mix_mode = "local-TF"
     mix_mode_line = f"\n  mixing_mode = '{mix_mode}'," if mix_mode else ""
     cfg_maxstep = getattr(config, "electron_maxstep", None)
     if retry:
-        eff_maxstep = max(150, int(cfg_maxstep)) if cfg_maxstep is not None else 150
+        min_retry_steps = 200 if occ_mode == "from_input" else 150
+        eff_maxstep = max(min_retry_steps, int(cfg_maxstep)) if cfg_maxstep is not None else min_retry_steps
         retry_lines = f"{mix_mode_line}\n  electron_maxstep = {eff_maxstep},"
     else:
         maxstep_line = ""
@@ -390,7 +400,7 @@ def write_qe_input(
 &ELECTRONS
   conv_thr = {conv_thr},
   mixing_beta = {mixing_beta},
-  mixing_ndim = {mixing_ndim},
+  mixing_ndim = {eff_mixing_ndim},
   diagonalization = '{diagonalization}',{david_line}{retry_lines}
 /
 """

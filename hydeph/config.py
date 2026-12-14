@@ -7,7 +7,7 @@ import json
 import logging
 import re
 from dataclasses import dataclass, field, fields
-from typing import List, Dict, Optional, Tuple, Any, Iterable, Set
+from typing import List, Dict, Optional, Tuple, Any, Iterable, Set, Union
 
 logger = logging.getLogger(__name__)
 
@@ -447,10 +447,10 @@ class ToolkitConfig:
         Batch size for Delta-NEP training. Default is 2000.
     nep_steps : int
         Number of training generations for Delta-NEP. Default is 30000.
-    nep_cutoff_radial : float
-        Radial cutoff for Delta-NEP in Angstroms. Default is 4.5.
-    nep_cutoff_angular : float
-        Angular cutoff for Delta-NEP in Angstroms. Default is 3.5.
+    nep_cutoff_radial : float or "auto"
+        Radial cutoff for Delta-NEP in Angstroms, or "auto" (min(6.0, 0.48 * min_L)). Default is 4.5.
+    nep_cutoff_angular : float or "auto"
+        Angular cutoff for Delta-NEP in Angstroms, or "auto" (min(4.5, 0.38 * min_L)). Default is 3.5.
     nep_n_max_radial : int
         Radial expansion basis size for Delta-NEP. Default is 6.
     nep_n_max_angular : int
@@ -458,7 +458,21 @@ class ToolkitConfig:
     nep_basis_size : int
         Descriptor basis size for Delta-NEP. Default is 8.
     nep_l_max : int
-        Maximum angular momentum for Delta-NEP expansion. Default is 2.
+        Maximum angular momentum (3-body) for Delta-NEP expansion. Default is 2.
+    nep_lambda_e : float or "auto" or None
+        GPUMD energy loss weight (`lambda_e`). Default "auto" scales from training rms(Delta F)/std(Delta E/atom).
+    nep_lambda_f : float or None
+        GPUMD force loss weight (`lambda_f`). Default is 1.0.
+    nep_lambda_1 : float or "auto" or None
+        GPUMD L1 regularization weight (`lambda_1`). Default "auto" scales smoothly with rms(Delta F).
+    nep_lambda_2 : float or "auto" or None
+        GPUMD L2 regularization weight (`lambda_2`). Default "auto" scales smoothly with rms(Delta F).
+    nep_population : int
+        GPUMD SNES population size (`10..200`). Default is 50.
+    nep_fc_endpoint_weight : float or "auto"
+        Training weight for lambda=0 and lambda=1 Franck-Condon endpoints. Default "auto" (4.0, or 8.0 when R_{F/E} > 35).
+    max_erel_error_meV : float, optional
+        Absolute relaxation-energy error floor (meV) for the Delta E_rel QC gate alongside `max_erel_error_pct`. Default is 5.0.
 
     enable_anharmonic : bool
         Whether to compute anharmonic MD velocity-autocorrelation spectra.
@@ -531,6 +545,7 @@ class ToolkitConfig:
     delta_scf_lumo_degeneracy: Optional[int] = None
     delta_scf_spin_channel: Optional[int] = None
     auto_jahn_teller_distortion: bool = True
+    ground_state_jahn_teller_distortion: Union[bool, str] = "auto"
     jahn_teller_amplitude: float = 0.04
     paired_delta_nep: bool = True
     dft_es_candidates: str = "all"  # "all" (paired with ground state dataset) or "fc_path"
@@ -628,17 +643,24 @@ class ToolkitConfig:
     nep_neurons: int = 30
     nep_batch: int = 2000
     nep_steps: int = 30000
-    nep_cutoff_radial: float = 4.5
-    nep_cutoff_angular: float = 3.5
+    nep_cutoff_radial: Union[float, str] = 4.5
+    nep_cutoff_angular: Union[float, str] = 3.5
     nep_n_max_radial: int = 6
     nep_n_max_angular: int = 4
     nep_basis_size: int = 8
     nep_l_max: int = 2
+    nep_lambda_e: Optional[Union[float, str]] = "auto"
+    nep_lambda_f: Optional[float] = 1.0
+    nep_lambda_1: Optional[Union[float, str]] = "auto"
+    nep_lambda_2: Optional[Union[float, str]] = "auto"
+    nep_population: int = 50
+    nep_fc_endpoint_weight: Union[float, str] = "auto"
     nep_committee_size: int = 1
     max_test_force_rmse_eV_A: float = 0.15
     max_gs_residual_force_eV_A: float = 0.05
     max_refinement_displacement_A: float = 0.05
     max_erel_error_pct: float = 15.0
+    max_erel_error_meV: Optional[float] = 5.0
     max_fc_path_error_meV: Optional[float] = None  # Defaults to max(35.0, max_fc_path_error_meV_per_atom * n_atoms)
     max_fc_path_error_meV_per_atom: float = 0.5
     max_small_displacement_force_rmse_eV_A: float = 0.08
@@ -690,6 +712,8 @@ class ToolkitConfig:
     anharmonic_n_trajectories: int = 16
     anharmonic_acf_damping_meV: float = 2.0
     anharmonic_md_surface: str = "auto"  # "auto", "es" (excited-state PES), or "gs" (ground-state PES)
+    anharmonic_md_backend: str = "auto"  # "auto", "gpumd" (GPU additive Delta-NEP), or "cpu" (ASE CPUNEP)
+    gpumd_executable: Optional[str] = None
     anharmonic_planar_md: bool = False
     anharmonic_layer_com_constraint: Any = "auto"
     anharmonic_md_supercell: str = "auto"
@@ -1301,6 +1325,26 @@ class ToolkitConfig:
             if float(self.degauss) <= 0.0:
                 raise ValueError(f"Invalid degauss: {self.degauss}. Must be > 0 when qe_occupations='smearing'.")
 
+        gs_jt = self.ground_state_jahn_teller_distortion
+        if isinstance(gs_jt, str):
+            gs_jt_norm = gs_jt.strip().lower()
+            if gs_jt_norm == "auto":
+                self.ground_state_jahn_teller_distortion = "auto"
+            elif gs_jt_norm in ("true", "1", "yes"):
+                self.ground_state_jahn_teller_distortion = True
+            elif gs_jt_norm in ("false", "0", "no"):
+                self.ground_state_jahn_teller_distortion = False
+            else:
+                raise ValueError(
+                    f"Invalid ground_state_jahn_teller_distortion: '{gs_jt}'. "
+                    "Must be True, False, or 'auto'."
+                )
+        elif not isinstance(gs_jt, bool):
+            raise ValueError(
+                f"Invalid ground_state_jahn_teller_distortion: {gs_jt!r}. "
+                "Must be True, False, or 'auto'."
+            )
+
         if self.input_dft is not None:
             if self.exx_fraction is not None and not (0.0 <= float(self.exx_fraction) <= 1.0):
                 raise ValueError(f"Invalid exx_fraction: {self.exx_fraction}. Must be between 0.0 and 1.0.")
@@ -1411,6 +1455,8 @@ class ToolkitConfig:
             raise ValueError(f"Invalid max_refinement_displacement_A: {self.max_refinement_displacement_A}. Must be > 0.")
         if float(self.max_erel_error_pct) <= 0.0:
             raise ValueError(f"Invalid max_erel_error_pct: {self.max_erel_error_pct}. Must be > 0.")
+        if self.max_erel_error_meV is not None and float(self.max_erel_error_meV) <= 0.0:
+            raise ValueError(f"Invalid max_erel_error_meV: {self.max_erel_error_meV}. Must be > 0 or null.")
         if self.max_fc_path_error_meV is not None and float(self.max_fc_path_error_meV) <= 0.0:
             raise ValueError(f"Invalid max_fc_path_error_meV: {self.max_fc_path_error_meV}. Must be > 0.")
         if float(self.max_fc_path_error_meV_per_atom) <= 0.0:
@@ -1427,10 +1473,33 @@ class ToolkitConfig:
             raise ValueError(f"Invalid dft_mode_displacement_A: {self.dft_mode_displacement_A}. Must be > 0.")
         if int(self.nep_batch) < 1:
             raise ValueError(f"Invalid nep_batch: {self.nep_batch}. Must be >= 1.")
-        if float(self.nep_cutoff_radial) <= 0.0 or float(self.nep_cutoff_angular) <= 0.0:
-            raise ValueError("nep_cutoff_radial and nep_cutoff_angular must be > 0 Angstrom.")
+        for cut_attr in ("nep_cutoff_radial", "nep_cutoff_angular"):
+            cval = getattr(self, cut_attr)
+            if isinstance(cval, str) and cval.strip().lower() == "auto":
+                setattr(self, cut_attr, "auto")
+            elif float(cval) <= 0.0:
+                raise ValueError(f"{cut_attr} must be > 0 Angstrom or 'auto' (got {cval!r}).")
         if int(self.nep_n_max_radial) < 1 or int(self.nep_n_max_angular) < 1 or int(self.nep_basis_size) < 1:
             raise ValueError("nep_n_max_radial, nep_n_max_angular, and nep_basis_size must be >= 1.")
+        if int(self.nep_l_max) < 1:
+            raise ValueError(f"Invalid nep_l_max: {self.nep_l_max}. Must be >= 1.")
+        if not (10 <= int(self.nep_population) <= 200):
+            raise ValueError(f"Invalid nep_population: {self.nep_population}. Must be between 10 and 200.")
+        for lam_attr in ("nep_lambda_e", "nep_lambda_1", "nep_lambda_2"):
+            lval = getattr(self, lam_attr)
+            if lval is None:
+                continue
+            if isinstance(lval, str) and lval.strip().lower() == "auto":
+                setattr(self, lam_attr, "auto")
+            elif float(lval) < 0.0:
+                raise ValueError(f"Invalid {lam_attr}: {lval}. Must be >= 0, 'auto', or null.")
+        if self.nep_lambda_f is not None and float(self.nep_lambda_f) < 0.0:
+            raise ValueError(f"Invalid nep_lambda_f: {self.nep_lambda_f}. Must be >= 0 or null.")
+        epw = self.nep_fc_endpoint_weight
+        if isinstance(epw, str) and epw.strip().lower() == "auto":
+            self.nep_fc_endpoint_weight = "auto"
+        elif float(epw) <= 0.0:
+            raise ValueError(f"Invalid nep_fc_endpoint_weight: {epw}. Must be > 0 or 'auto'.")
 
         # Phonon and lineshape parameters validation
         if self.finite_size_acoustic_cutoff is None:
@@ -1469,6 +1538,10 @@ class ToolkitConfig:
         if str(self.anharmonic_md_surface).lower() not in ("auto", "es", "gs"):
             raise ValueError(
                 f"Invalid anharmonic_md_surface: '{self.anharmonic_md_surface}'. Must be 'auto', 'es', or 'gs'."
+            )
+        if str(self.anharmonic_md_backend).strip().lower() not in ("auto", "gpumd", "cpu"):
+            raise ValueError(
+                f"Invalid anharmonic_md_backend: '{self.anharmonic_md_backend}'. Must be 'auto', 'gpumd', or 'cpu'."
             )
         if float(self.anharmonic_acf_damping_meV) <= 0.0:
             raise ValueError(f"Invalid anharmonic_acf_damping_meV: {self.anharmonic_acf_damping_meV}. Must be > 0.")

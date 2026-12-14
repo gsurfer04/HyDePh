@@ -498,6 +498,18 @@ class DefectBuilder:
         """Prepares Quantum ESPRESSO relaxation and SCF inputs and standalone SLURM batch scripts for decoupled HPC execution."""
         qe_runner = self._get_qe_runner()
         center = self.vac_pos if self.vac_pos is not None else get_defect_center(defect_sc)
+        init_gs = defect_sc
+        gs_jt = getattr(self.config, "ground_state_jahn_teller_distortion", "auto")
+        if gs_jt is True:
+            jt_amp = float(getattr(self.config, "jahn_teller_amplitude", 0.04))
+            init_gs, gs_pair = apply_jahn_teller_distortion(
+                defect_sc, defect_center=center, amplitude=jt_amp
+            )
+            logger.info(
+                f"    [+] Pre-applied ground-state Jahn-Teller symmetry-breaking perturbation (amplitude {jt_amp:.3f} A on "
+                f"coordinating atoms {gs_pair}) to ground-state relaxation input deck."
+            )
+
         init_es = None
         if getattr(self.config, "excited_state_method", "delta_scf").lower() == "delta_scf":
             es_seed = getattr(self.config, "excited_state_seed_path", None)
@@ -511,17 +523,17 @@ class DefectBuilder:
                 if lumo_deg == 1 and getattr(self.config, "auto_jahn_teller_distortion", True):
                     jt_amp = getattr(self.config, "jahn_teller_amplitude", 0.04)
                     init_es, pair = apply_jahn_teller_distortion(
-                        defect_sc, defect_center=center, amplitude=jt_amp
+                        init_gs, defect_center=center, amplitude=jt_amp
                     )
                     logger.info(
                         f"    [+] Pre-applied Jahn-Teller symmetry-breaking perturbation (amplitude {jt_amp:.3f} Å on "
                         f"coordinating atoms {pair}) to excited-state relaxation input deck."
                     )
                 else:
-                    init_es = defect_sc.copy()
+                    init_es = init_gs.copy()
 
         return qe_runner.prepare_relaxation_inputs(
-            defect_sc=defect_sc,
+            defect_sc=init_gs,
             init_es=init_es,
             calc_dir_base=self.config.workspace_dir,
             write_slurm_scripts=True,
@@ -579,13 +591,65 @@ class DefectBuilder:
                 qe_runner = self._get_qe_runner()
                 gs_calc_dir = os.path.join(self.config.workspace_dir, "qe_gs_relax")
                 tot_mag = int(self.config.spin_multiplicity - 1) if self.config.spin_polarized else 0
-                at_gs = qe_runner.run_relaxation(
-                    defect_sc,
-                    calc_dir=gs_calc_dir,
-                    tot_magnetization=tot_mag,
-                    nspin=2 if (self.config.spin_polarized or tot_mag > 0) else 1,
-                    force_rerun=force,
-                )
+                nspin_gs = 2 if (self.config.spin_polarized or tot_mag > 0) else 1
+                gs_jt = getattr(self.config, "ground_state_jahn_teller_distortion", "auto")
+                jt_amp = float(getattr(self.config, "jahn_teller_amplitude", 0.04))
+                init_gs = defect_sc
+                if gs_jt is True:
+                    init_gs, gs_pair = apply_jahn_teller_distortion(
+                        defect_sc, defect_center=center, amplitude=jt_amp
+                    )
+                    logger.info(
+                        f"    [+] Pre-applied ground-state Jahn-Teller perturbation (amplitude {jt_amp:.3f} A on "
+                        f"coordinating atoms {gs_pair})."
+                    )
+                try:
+                    at_gs = qe_runner.run_relaxation(
+                        init_gs,
+                        calc_dir=gs_calc_dir,
+                        tot_magnetization=tot_mag,
+                        nspin=nspin_gs,
+                        force_rerun=force,
+                    )
+                except Exception as first_exc:
+                    pw_out_gs = os.path.join(gs_calc_dir, "pw.out")
+                    scf_failed = False
+                    if os.path.isfile(pw_out_gs):
+                        try:
+                            with open(pw_out_gs, "r", encoding="utf-8", errors="replace") as gf:
+                                scf_failed = "convergence not achieved" in gf.read().lower()
+                        except Exception:
+                            scf_failed = False
+                    occ_cfg = str(getattr(self.config, "qe_occupations", "fixed")).lower()
+                    if gs_jt in ("auto", True) and scf_failed and occ_cfg == "fixed":
+                        retry_gs = init_gs
+                        if gs_jt == "auto":
+                            retry_gs, gs_pair = apply_jahn_teller_distortion(
+                                defect_sc, defect_center=center, amplitude=jt_amp
+                            )
+                            logger.warning(
+                                f"    [!] Ground-state fixed-occupation SCF did not converge; applying Jahn-Teller "
+                                f"symmetry breaking (amplitude {jt_amp:.3f} A on atoms {gs_pair}) with gentle Gaussian "
+                                f"smearing (degauss=0.002 Ry) and retrying..."
+                            )
+                        else:
+                            logger.warning(
+                                "    [!] Ground-state fixed-occupation SCF did not converge; retrying with gentle "
+                                "Gaussian smearing stabilization (degauss=0.002 Ry)..."
+                            )
+                        stab_degauss = min(float(getattr(self.config, "degauss", 0.005)), 0.002)
+                        at_gs = qe_runner.run_relaxation(
+                            retry_gs,
+                            calc_dir=gs_calc_dir,
+                            tot_magnetization=tot_mag,
+                            nspin=nspin_gs,
+                            occupations_mode="smearing",
+                            smearing="gaussian",
+                            degauss=stab_degauss,
+                            force_rerun=True,
+                        )
+                    else:
+                        raise first_exc
                 at_gs.calc = None
                 at_gs.info["defect_center"] = np.asarray(center, dtype=float)
                 at_gs.info["gs_source"] = "dft"
@@ -750,7 +814,18 @@ class DefectBuilder:
                 gs_out = os.path.join(gs_calc_dir, "pw.out")
 
                 target_sc = getattr(self.config, "delta_scf_spin_channel", None)
-                builder_gap_info = parse_qe_band_gap(gs_out, target_spin_channel=target_sc) if os.path.isfile(gs_out) else None
+                exp_homo = getattr(self.config, "delta_scf_homo_band", None)
+                exp_lumo = getattr(self.config, "delta_scf_lumo_band", None)
+                builder_gap_info = (
+                    parse_qe_band_gap(
+                        gs_out,
+                        target_spin_channel=target_sc,
+                        expected_homo_band=exp_homo,
+                        expected_lumo_band=exp_lumo,
+                    )
+                    if os.path.isfile(gs_out)
+                    else None
+                )
 
                 spec = resolve_delta_scf_spec(
                     at_gs,
@@ -762,6 +837,8 @@ class DefectBuilder:
                 gap_info = spec.get("gap_info")
                 homo_deg = spec["homo_degeneracy"]
                 lumo_deg = spec["lumo_degeneracy"]
+                det_homo_deg = spec.get("detected_homo_degeneracy", gap_info.get("homo_degeneracy", 1) if gap_info else 1)
+                det_lumo_deg = spec.get("detected_lumo_degeneracy", gap_info.get("lumo_degeneracy", 1) if gap_info else 1)
                 homo_b = spec["homo_band"]
                 lumo_b = spec["lumo_band"]
                 spin_chan = spec["spin_channel"]
@@ -794,13 +871,13 @@ class DefectBuilder:
                     except Exception as e:
                         logger.warning(f"    [!] Could not load excited_state_seed_path '{es_seed}': {e}")
                 elif gap_info is not None and (
-                    (lumo_deg == 1 and gap_info.get("lumo_degeneracy", 1) > 1)
-                    or (homo_deg == 1 and gap_info.get("homo_degeneracy", 1) > 1)
+                    (lumo_deg == 1 and det_lumo_deg > 1)
+                    or (homo_deg == 1 and det_homo_deg > 1)
                 ):
                     auto_jt = getattr(self.config, "auto_jahn_teller_distortion", True)
                     jt_amp = getattr(self.config, "jahn_teller_amplitude", 0.04)
-                    manifold_str = "LUMO" if (lumo_deg == 1 and gap_info.get("lumo_degeneracy", 1) > 1) else "HOMO"
-                    manifold_deg = gap_info.get("lumo_degeneracy", 1) if manifold_str == "LUMO" else gap_info.get("homo_degeneracy", 1)
+                    manifold_str = "LUMO" if (lumo_deg == 1 and det_lumo_deg > 1) else "HOMO"
+                    manifold_deg = det_lumo_deg if manifold_str == "LUMO" else det_homo_deg
                     if auto_jt:
                         init_es, perturbed_atoms = apply_jahn_teller_distortion(
                             at_gs,

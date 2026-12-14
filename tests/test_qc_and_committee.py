@@ -545,3 +545,186 @@ def test_qc_fc_path_gate_per_atom_vs_explicit_override(tmp_path):
         )
 
 
+def test_deduce_nep_hyperparameters_and_nep_in_controls(tmp_path):
+    """Verify data-driven NEP hyperparameter deduction and explicit nep.in keyword serialization."""
+    from hydeph.delta_trainer import deduce_nep_hyperparameters, write_delta_nep_in
+
+    # Case 1: High R_{F/E} covalent dataset (large N=200, small per-atom E std, moderate F rms)
+    covalent_frames = []
+    for i in range(6):
+        at = Atoms("C200", positions=[[0, 0, 0]] * 200, cell=[10.72, 10.72, 10.72], pbc=True)
+        e_val = 200.0 * (0.006 if i % 2 == 0 else -0.006)  # std(dE/N) = 0.006 eV/atom
+        f_arr = np.full((200, 3), 0.30 if i % 2 == 0 else -0.30)  # rms(dF) = 0.30 -> R_{F/E} = 50
+        at.info = {"energy": e_val}
+        at.arrays["forces"] = f_arr
+        covalent_frames.append(at)
+
+    cfg_auto = _make_cfg(
+        tmp_path,
+        nep_cutoff_radial="auto",
+        nep_cutoff_angular="auto",
+        nep_lambda_e="auto",
+        nep_lambda_1="auto",
+        nep_lambda_2="auto",
+        nep_fc_endpoint_weight="auto",
+    )
+    hp_cov = deduce_nep_hyperparameters(covalent_frames, cfg_auto)
+    assert hp_cov["r_fe"] == pytest.approx(50.0, abs=0.5)
+    assert hp_cov["lambda_e"] == pytest.approx(12.5, abs=0.2)
+    assert hp_cov["lambda_1"] == pytest.approx(0.03, abs=1e-3)
+    assert hp_cov["lambda_2"] == pytest.approx(0.03, abs=1e-3)
+    assert hp_cov["fc_endpoint_weight"] == pytest.approx(8.0)
+    # Cutoffs auto-bounded below L/2 = 5.36 A
+    assert hp_cov["cutoff_radial"] == pytest.approx(round(0.48 * 10.72, 2))
+    assert hp_cov["cutoff_angular"] == pytest.approx(round(0.38 * 10.72, 2))
+
+    # Case 2: Low R_{F/E} ionic dataset
+    ionic_frames = []
+    for i in range(6):
+        at = Atoms("NaCl", positions=[[0, 0, 0], [2.8, 0, 0]], cell=[20.0, 20.0, 20.0], pbc=True)
+        e_val = 2.0 * (0.03 if i % 2 == 0 else -0.03)
+        f_arr = np.full((2, 3), 0.12)
+        at.info = {"energy": e_val}
+        at.arrays["forces"] = f_arr
+        ionic_frames.append(at)
+    hp_ion = deduce_nep_hyperparameters(ionic_frames, cfg_auto)
+    assert hp_ion["lambda_e"] == pytest.approx(1.0)
+    assert hp_ion["fc_endpoint_weight"] == pytest.approx(4.0)
+    assert hp_ion["cutoff_radial"] == pytest.approx(6.0)
+    assert hp_ion["cutoff_angular"] == pytest.approx(4.5)
+
+    # Case 3: Explicit controls written cleanly to nep.in
+    nep_in = tmp_path / "nep_explicit.in"
+    write_delta_nep_in(
+        str(nep_in),
+        ["C", "Si"],
+        neurons=40,
+        batch=35,
+        steps=25000,
+        cutoff_radial=5.15,
+        cutoff_angular=4.07,
+        l_max=4,
+        lambda_e=12.5,
+        lambda_f=1.0,
+        lambda_1=0.03,
+        lambda_2=0.03,
+        population=60,
+    )
+    txt = nep_in.read_text(encoding="utf-8")
+    assert "l_max 4 2" in txt
+    assert "population 60" in txt
+    assert "lambda_1 0.03" in txt
+    assert "lambda_2 0.03" in txt
+    assert "lambda_e 12.5" in txt
+    assert "lambda_f 1.0" in txt
+
+
+def test_qc_erel_mev_floor_handles_ultra_low_s_defects(tmp_path):
+    """Verify max_erel_error_meV prevents false QC failure on ultra-low Delta E_rel when absolute error is small."""
+    frames = []
+    for i in range(4):
+        at = Atoms("C4", positions=[[0, 0, 0], [1.5, 0, 0], [0, 1.5, 0], [0, 0, 1.5]], cell=[8, 8, 8], pbc=True)
+        if i == 0:
+            at.info = {"sample_type": "franck_condon", "frame_id": "fc_00", "lambda": 0.0, "energy": 10.0}
+        elif i == 1:
+            # Delta E_rel,DFT = 25 meV (0.025 eV), while calc_hyb predicts 29 meV (4 meV = 16% > 15%)
+            at.info = {"sample_type": "franck_condon", "frame_id": "fc_01", "lambda": 1.0, "energy": 10.025}
+        else:
+            at.info = {"sample_type": "rattle", "frame_id": f"r_{i}", "energy": 10.0}
+        at.arrays["forces"] = np.zeros((4, 3))
+        frames.append(at)
+
+    class SlopeToyCalc(ToyHybridDefectCalculator):
+        def get_potential_energy(self, atoms=None):
+            if atoms is not None and (
+                atoms.info.get("frame_id") == "fc_01" or abs(float(atoms.info.get("lambda", 0.0)) - 1.0) < 1e-4
+            ):
+                return 10.029
+            return 10.0
+
+    calc_hyb = SlopeToyCalc()
+    # With max_erel_error_meV=5.0 floor, 4.0 meV (16.0%) passes
+    cfg_floor = _make_cfg(
+        tmp_path,
+        max_erel_error_pct=15.0,
+        max_erel_error_meV=5.0,
+        max_gs_residual_force_eV_A=10.0,
+        max_small_displacement_force_rmse_eV_A=10.0,
+        max_test_force_rmse_eV_A=10.0,
+        allow_fallbacks=False,
+    )
+    qc = evaluate_delta_nep_quality_control(
+        calc_hybrid=calc_hyb,
+        labeled_frames=frames,
+        at_gs=frames[0].copy(),
+        workspace_dir=str(tmp_path),
+        config=cfg_floor,
+        write_files=False,
+    )
+    assert qc["delta_erel_error_meV"] == pytest.approx(4.0, abs=1e-3)
+    assert qc["delta_erel_error_pct"] == pytest.approx(16.0, abs=0.1)
+    assert qc["gates"]["erel_error_gate"] is True
+
+    # With tighter max_erel_error_meV=3.0, 4.0 meV (16%) fails
+    cfg_tight = _make_cfg(
+        tmp_path,
+        max_erel_error_pct=15.0,
+        max_erel_error_meV=3.0,
+        max_gs_residual_force_eV_A=10.0,
+        max_small_displacement_force_rmse_eV_A=10.0,
+        max_test_force_rmse_eV_A=10.0,
+        allow_fallbacks=False,
+    )
+    with pytest.raises(ValueError, match="erel_error_gate"):
+        evaluate_delta_nep_quality_control(
+            calc_hybrid=calc_hyb,
+            labeled_frames=frames,
+            at_gs=frames[0].copy(),
+            workspace_dir=str(tmp_path),
+            config=cfg_tight,
+            write_files=False,
+        )
+
+
+def test_train_delta_nep_clears_stale_restart_and_nep_txt(tmp_path):
+    """Verify retraining removes stale nep.restart and nep.txt so GPUMD never rejects changed nep.in architecture."""
+    ws = tmp_path / "ws_clean"
+    tdir = ws / "delta_nep_training"
+    tdir.mkdir(parents=True)
+    stale_restart = tdir / "nep.restart"
+    stale_restart.write_text("stale restart", encoding="utf-8")
+    stale_txt = tdir / "nep.txt"
+    stale_txt.write_text("stale nep.txt", encoding="utf-8")
+
+    mock_nep = tmp_path / "mock_nep.py"
+    mock_nep.write_text(
+        "import os\n"
+        "assert not os.path.exists('nep.restart'), 'stale nep.restart was not removed!'\n"
+        "assert not os.path.exists('nep.txt'), 'stale nep.txt was not removed!'\n"
+        "open('nep.txt', 'w').write('nep4 1 C\\n')\n",
+        encoding="utf-8",
+    )
+
+    frames = []
+    for i in range(4):
+        at = Atoms("C4", positions=[[0, 0, 0], [1.4, 0, 0], [0, 1.4, 0], [0, 0, 1.4]], cell=[6, 6, 6], pbc=True)
+        at.info = {"energy": 0.01 * i, "sample_type": "rattle", "frame_id": f"r_{i}"}
+        at.arrays["forces"] = np.zeros((4, 3))
+        frames.append(at)
+
+    cfg = _make_cfg(
+        tmp_path,
+        workspace_dir=str(ws),
+        nep_exe=str(mock_nep),
+        nep_l_max=4,
+        nep_neurons=40,
+        nep_steps=100,
+    )
+    trainer = DeltaTrainer(cfg)
+    pot = trainer.train_delta_nep(frames)
+    assert os.path.isfile(pot)
+    assert not stale_restart.exists()
+
+
+
+

@@ -92,22 +92,129 @@ def write_delta_nep_in(
     n_max_angular: int = 4,
     basis_size: int = 8,
     l_max: int = 2,
+    lambda_e: Optional[float] = None,
+    lambda_f: Optional[float] = None,
+    lambda_1: Optional[float] = None,
+    lambda_2: Optional[float] = None,
+    population: int = 50,
 ):
-    """Writes `nep.in` for Delta-NEP training with exposed architectural hyperparameters."""
+    """Writes `nep.in` for Delta-NEP training with exposed architectural and loss hyperparameters."""
     elem_str = " ".join(unique_elements)
-    content = f"""type {len(unique_elements)} {elem_str}
-version 4
-cutoff {cutoff_radial} {cutoff_angular}
-n_max {n_max_radial} {n_max_angular}
-basis_size {basis_size} {basis_size}
-l_max {l_max} 1
-neuron {neurons}
-batch {batch}
-population 50
-generation {steps}
-"""
+    l_max_4body = 2 if int(l_max) >= 4 else 1
+    lines = [
+        f"type {len(unique_elements)} {elem_str}",
+        "version 4",
+        f"cutoff {cutoff_radial} {cutoff_angular}",
+        f"n_max {n_max_radial} {n_max_angular}",
+        f"basis_size {basis_size} {basis_size}",
+        f"l_max {l_max} {l_max_4body}",
+        f"neuron {neurons}",
+        f"batch {batch}",
+        f"population {int(population)}",
+        f"generation {steps}",
+    ]
+    if lambda_1 is not None:
+        lines.append(f"lambda_1 {float(lambda_1)}")
+    if lambda_2 is not None:
+        lines.append(f"lambda_2 {float(lambda_2)}")
+    if lambda_e is not None:
+        lines.append(f"lambda_e {float(lambda_e)}")
+    if lambda_f is not None:
+        lines.append(f"lambda_f {float(lambda_f)}")
+    content = "\n".join(lines) + "\n"
     with open(out_path, "w") as f:
         f.write(content)
+
+
+def deduce_nep_hyperparameters(delta_frames: List[Atoms], config: ToolkitConfig) -> Dict[str, Any]:
+    """Resolves explicit or data-driven ('auto') NEP architecture, loss, and regularization parameters.
+
+    Uses the dimensionless force-to-energy residual scale `R_{F/E} = rms(Delta F) / std(Delta E / N_atoms)`
+    and minimum supercell box length so small-signal covalent centers automatically receive balanced
+    energy weighting (`lambda_e`), scaled regularization (`lambda_1`, `lambda_2`), and safe cutoffs.
+    """
+    e_pa_list = []
+    f_chunks = []
+    min_cell_l = None
+    for fr in delta_frames:
+        nat = max(1, len(fr))
+        try:
+            e_pa_list.append(get_frame_energy(fr) / nat)
+        except KeyError:
+            pass
+        try:
+            f_chunks.append(np.asarray(get_frame_forces(fr), dtype=float).ravel())
+        except KeyError:
+            pass
+        try:
+            pbc_arr = np.asarray(fr.pbc, dtype=bool)
+            lens = fr.cell.lengths()
+            p_lens = [float(lens[ax]) for ax in range(3) if (pbc_arr[ax] if len(pbc_arr) == 3 else True) and lens[ax] > 1.0]
+            if p_lens:
+                cur_min = min(p_lens)
+                min_cell_l = cur_min if min_cell_l is None else min(min_cell_l, cur_min)
+        except Exception:
+            pass
+
+    std_e_pa = float(np.std(e_pa_list)) if len(e_pa_list) > 1 else 0.0
+    f_all = np.concatenate(f_chunks) if f_chunks else np.empty(0, dtype=float)
+    rms_f = float(np.sqrt(np.mean(f_all ** 2))) if len(f_all) > 0 else 0.0
+    r_fe = (rms_f / max(std_e_pa, 1e-5)) if (len(e_pa_list) > 1 and std_e_pa > 1e-6 and rms_f > 0.0) else 0.0
+    eff_min_l = float(min_cell_l) if min_cell_l is not None else 12.0
+
+    raw_rcut = getattr(config, "nep_cutoff_radial", 4.5)
+    if isinstance(raw_rcut, str) and raw_rcut.strip().lower() == "auto":
+        cutoff_radial = round(max(3.5, min(6.0, 0.48 * eff_min_l)), 2)
+    else:
+        cutoff_radial = float(raw_rcut)
+
+    raw_acut = getattr(config, "nep_cutoff_angular", 3.5)
+    if isinstance(raw_acut, str) and raw_acut.strip().lower() == "auto":
+        cutoff_angular = round(max(3.0, min(4.5, 0.38 * eff_min_l, cutoff_radial)), 2)
+    else:
+        cutoff_angular = float(raw_acut)
+
+    def _resolve_reg(val: Any) -> Optional[float]:
+        if val is None:
+            return None
+        if isinstance(val, str) and val.strip().lower() == "auto":
+            return round(float(np.clip(0.05 * (rms_f / 0.50), 0.01, 0.05)), 4) if rms_f > 0.0 else 0.05
+        return float(val)
+
+    raw_le = getattr(config, "nep_lambda_e", "auto")
+    if raw_le is None:
+        lambda_e = None
+    elif isinstance(raw_le, str) and raw_le.strip().lower() == "auto":
+        lambda_e = round(float(np.clip(0.25 * r_fe, 1.0, 20.0)), 3) if r_fe > 0.0 else 1.0
+    else:
+        lambda_e = float(raw_le)
+
+    raw_lf = getattr(config, "nep_lambda_f", 1.0)
+    lambda_f = None if raw_lf is None else float(raw_lf)
+    lambda_1 = _resolve_reg(getattr(config, "nep_lambda_1", "auto"))
+    lambda_2 = _resolve_reg(getattr(config, "nep_lambda_2", "auto"))
+
+    raw_epw = getattr(config, "nep_fc_endpoint_weight", "auto")
+    if isinstance(raw_epw, str) and raw_epw.strip().lower() == "auto":
+        fc_endpoint_weight = 8.0 if r_fe > 35.0 else 4.0
+    else:
+        fc_endpoint_weight = float(raw_epw)
+
+    population = int(getattr(config, "nep_population", 50))
+    return {
+        "cutoff_radial": cutoff_radial,
+        "cutoff_angular": cutoff_angular,
+        "lambda_e": lambda_e,
+        "lambda_f": lambda_f,
+        "lambda_1": lambda_1,
+        "lambda_2": lambda_2,
+        "population": population,
+        "fc_endpoint_weight": fc_endpoint_weight,
+        "std_e_per_atom_eV": std_e_pa,
+        "rms_f_eV_A": rms_f,
+        "r_fe": r_fe,
+        "min_cell_L_A": eff_min_l,
+    }
 
 
 def stratified_train_test_split(
@@ -173,15 +280,23 @@ def _compute_training_digest(
     batch: int,
     steps: int,
     config: Optional[ToolkitConfig] = None,
+    resolved_params: Optional[Dict[str, Any]] = None,
 ) -> str:
     """Computes a SHA256 digest of the delta training dataset, architectural parameters, and foundation potential."""
     h = hashlib.sha256()
-    r_cut = getattr(config, "nep_cutoff_radial", 4.5) if config else 4.5
-    a_cut = getattr(config, "nep_cutoff_angular", 3.5) if config else 3.5
+    rp = resolved_params or {}
+    r_cut = rp.get("cutoff_radial", getattr(config, "nep_cutoff_radial", 4.5) if config else 4.5)
+    a_cut = rp.get("cutoff_angular", getattr(config, "nep_cutoff_angular", 3.5) if config else 3.5)
     n_rad = getattr(config, "nep_n_max_radial", 6) if config else 6
     n_ang = getattr(config, "nep_n_max_angular", 4) if config else 4
     b_size = getattr(config, "nep_basis_size", 8) if config else 8
     l_max = getattr(config, "nep_l_max", 2) if config else 2
+    le = rp.get("lambda_e", getattr(config, "nep_lambda_e", "auto") if config else None)
+    lf = rp.get("lambda_f", getattr(config, "nep_lambda_f", 1.0) if config else None)
+    l1 = rp.get("lambda_1", getattr(config, "nep_lambda_1", "auto") if config else None)
+    l2 = rp.get("lambda_2", getattr(config, "nep_lambda_2", "auto") if config else None)
+    pop = rp.get("population", getattr(config, "nep_population", 50) if config else 50)
+    epw = rp.get("fc_endpoint_weight", getattr(config, "nep_fc_endpoint_weight", "auto") if config else 4.0)
 
     found_hash = "none"
     if config and getattr(config, "foundation_potential_path", None):
@@ -193,6 +308,7 @@ def _compute_training_digest(
     meta_str = (
         f"neurons={neurons};batch={batch};steps={steps};n={len(delta_frames)};"
         f"rcut={r_cut};acut={a_cut};nrad={n_rad};nang={n_ang};bsize={b_size};lmax={l_max};"
+        f"le={le};lf={lf};l1={l1};l2={l2};pop={pop};epw={epw};"
         f"foundation_sha256={found_hash}"
     )
     h.update(meta_str.encode("utf-8"))
@@ -217,7 +333,12 @@ def _is_fc_endpoint(fr: Atoms) -> bool:
     )
 
 
-def apply_training_frame_weights(frames: List[Atoms]) -> List[Atoms]:
+def apply_training_frame_weights(
+    frames: List[Atoms],
+    endpoint_weight: float = 4.0,
+    fc_hessian_weight: float = 2.5,
+    default_weight: float = 1.0,
+) -> List[Atoms]:
     """Assigns GPUMD per-configuration weights prioritizing FC anchors and Hessian frames.
 
     Preserves any explicit `weight` already attached to `fr.info`.
@@ -227,11 +348,11 @@ def apply_training_frame_weights(frames: List[Atoms]) -> List[Atoms]:
         copy_fr = fr.copy()
         if copy_fr.info.get("weight") is None:
             if _is_fc_endpoint(copy_fr):
-                copy_fr.info["weight"] = 4.0
+                copy_fr.info["weight"] = float(endpoint_weight)
             elif copy_fr.info.get("sample_type") == "franck_condon" or bool(copy_fr.info.get("is_hessian", False)):
-                copy_fr.info["weight"] = 2.5
+                copy_fr.info["weight"] = float(fc_hessian_weight)
             else:
-                copy_fr.info["weight"] = 1.0
+                copy_fr.info["weight"] = float(default_weight)
         weighted.append(copy_fr)
     return weighted
 
@@ -497,7 +618,19 @@ class DeltaTrainer:
         os.makedirs(train_dir, exist_ok=True)
 
         seed = self.config.random_seed
-        weighted_delta = apply_training_frame_weights(delta_frames)
+        nep_hp = deduce_nep_hyperparameters(delta_frames, self.config)
+        logger.info(
+            f"[+] Delta-NEP training profile: cutoff=({nep_hp['cutoff_radial']}, {nep_hp['cutoff_angular']}) A, "
+            f"lambda_e={nep_hp['lambda_e']}, lambda_f={nep_hp['lambda_f']}, "
+            f"reg=({nep_hp['lambda_1']}, {nep_hp['lambda_2']}), pop={nep_hp['population']}, "
+            f"fc_endpoint_weight={nep_hp['fc_endpoint_weight']} "
+            f"[R_F/E={nep_hp['r_fe']:.1f}, std(dE/N)={nep_hp['std_e_per_atom_eV']*1000:.2f} meV/at, "
+            f"rms(dF)={nep_hp['rms_f_eV_A']:.3f} eV/A]"
+        )
+        weighted_delta = apply_training_frame_weights(
+            delta_frames,
+            endpoint_weight=nep_hp["fc_endpoint_weight"],
+        )
         train_frames, test_frames = stratified_train_test_split(
             weighted_delta, test_fraction=0.20, seed=seed
         )
@@ -523,12 +656,17 @@ class DeltaTrainer:
             neurons=self.config.nep_neurons,
             batch=effective_batch,
             steps=self.config.nep_steps,
-            cutoff_radial=self.config.nep_cutoff_radial,
-            cutoff_angular=self.config.nep_cutoff_angular,
+            cutoff_radial=nep_hp["cutoff_radial"],
+            cutoff_angular=nep_hp["cutoff_angular"],
             n_max_radial=self.config.nep_n_max_radial,
             n_max_angular=self.config.nep_n_max_angular,
             basis_size=self.config.nep_basis_size,
             l_max=self.config.nep_l_max,
+            lambda_e=nep_hp["lambda_e"],
+            lambda_f=nep_hp["lambda_f"],
+            lambda_1=nep_hp["lambda_1"],
+            lambda_2=nep_hp["lambda_2"],
+            population=nep_hp["population"],
         )
 
         pot_dest = os.path.join(self.config.workspace_dir, pot_filename)
@@ -538,7 +676,12 @@ class DeltaTrainer:
         # Performance optimization: skip digest hashing if cached potential or manifest clearly does not exist
         if not force and os.path.isfile(pot_dest) and os.path.isfile(manifest_path):
             digest = _compute_training_digest(
-                weighted_delta, self.config.nep_neurons, effective_batch, self.config.nep_steps, config=self.config
+                weighted_delta,
+                self.config.nep_neurons,
+                effective_batch,
+                self.config.nep_steps,
+                config=self.config,
+                resolved_params=nep_hp,
             )
             try:
                 with open(manifest_path, "r", encoding="utf-8") as f:
@@ -556,12 +699,29 @@ class DeltaTrainer:
         nep_cmd = resolve_nep_executable(self.config.nep_exe)
         nep_args = [sys.executable, nep_cmd] if nep_cmd.endswith(".py") else [nep_cmd]
 
+        def _clean_nep_artifacts(target_dir: str) -> None:
+            for fname in (
+                "loss.out",
+                "nep.restart",
+                "nep.txt",
+                "energy_train.out",
+                "energy_test.out",
+                "force_train.out",
+                "force_test.out",
+                "stress_train.out",
+                "stress_test.out",
+                "virial_train.out",
+                "virial_test.out",
+            ):
+                fpath = os.path.join(target_dir, fname)
+                if os.path.isfile(fpath):
+                    try:
+                        os.remove(fpath)
+                    except OSError:
+                        pass
+
+        _clean_nep_artifacts(train_dir)
         loss_out = os.path.join(train_dir, "loss.out")
-        if os.path.isfile(loss_out):
-            try:
-                os.remove(loss_out)
-            except Exception:
-                pass
 
         total_steps = self.config.nep_steps
         pbar = tqdm(total=total_steps, desc="Training Delta-NEP", unit="gen", leave=False)
@@ -664,13 +824,19 @@ class DeltaTrainer:
                     neurons=self.config.nep_neurons,
                     batch=effective_batch,
                     steps=self.config.nep_steps,
-                    cutoff_radial=self.config.nep_cutoff_radial,
-                    cutoff_angular=self.config.nep_cutoff_angular,
+                    cutoff_radial=nep_hp["cutoff_radial"],
+                    cutoff_angular=nep_hp["cutoff_angular"],
                     n_max_radial=self.config.nep_n_max_radial,
                     n_max_angular=self.config.nep_n_max_angular,
                     basis_size=self.config.nep_basis_size,
                     l_max=self.config.nep_l_max,
+                    lambda_e=nep_hp["lambda_e"],
+                    lambda_f=nep_hp["lambda_f"],
+                    lambda_1=nep_hp["lambda_1"],
+                    lambda_2=nep_hp["lambda_2"],
+                    population=nep_hp["population"],
                 )
+                _clean_nep_artifacts(m_dir)
                 m_res = subprocess.run(nep_args, cwd=m_dir, capture_output=True, text=True)
                 if m_res.returncode != 0:
                     raise RuntimeError(f"Committee member {m} training failed:\n{m_res.stderr}\n{m_res.stdout}")
@@ -687,7 +853,12 @@ class DeltaTrainer:
 
         if digest is None:
             digest = _compute_training_digest(
-                weighted_delta, self.config.nep_neurons, effective_batch, self.config.nep_steps, config=self.config
+                weighted_delta,
+                self.config.nep_neurons,
+                effective_batch,
+                self.config.nep_steps,
+                config=self.config,
+                resolved_params=nep_hp,
             )
         manifest_data = {
             "digest": digest,
@@ -698,6 +869,7 @@ class DeltaTrainer:
             "batch": effective_batch,
             "steps": self.config.nep_steps,
             "committee_size": committee_size,
+            "hyperparameters": nep_hp,
             "timestamp": time.time(),
         }
         with open(manifest_path, "w", encoding="utf-8") as f:
@@ -1014,7 +1186,11 @@ def evaluate_delta_nep_quality_control(
         else float(max(35.0, per_atom_fc_gate * n_ref_atoms))
     )
     gate_fc_path = (fc_max_err_meV <= eff_fc_gate_meV) if fc_frames else True
-    gate_erel = (erel_err_pct <= config.max_erel_error_pct) if (fc_frames and f1 is not None) else True
+    max_erel_meV = getattr(config, "max_erel_error_meV", None)
+    gate_erel = (
+        (erel_err_pct <= config.max_erel_error_pct)
+        or (max_erel_meV is not None and erel_err_meV <= float(max_erel_meV))
+    ) if (fc_frames and f1 is not None) else True
 
     qc_passed = bool(
         gate_test_force
@@ -1057,10 +1233,13 @@ def evaluate_delta_nep_quality_control(
             f"(Gate <= {config.max_refinement_displacement_A:.3f} A: {'PASSED' if gate_refinement_disp else 'FAILED'})"
         )
     if fc_frames:
+        erel_gate_str = f"<= {config.max_erel_error_pct:.1f}%"
+        if max_erel_meV is not None:
+            erel_gate_str += f" or <= {float(max_erel_meV):.1f} meV"
         logger.info(
             f"    • FC Path Max Error: {fc_max_err_meV:.2f} meV ({fc_max_err_meV_atom:.2f} meV/atom, "
             f"Gate <= {eff_fc_gate_meV:.1f} meV: {'PASSED' if gate_fc_path else 'FAILED'}) | "
-            f"Delta E_rel Error: {erel_err_meV:.2f} meV / {erel_err_pct:.1f}% (Gate <= {config.max_erel_error_pct:.1f}%: {'PASSED' if gate_erel else 'FAILED'})"
+            f"Delta E_rel Error: {erel_err_meV:.2f} meV / {erel_err_pct:.1f}% (Gate {erel_gate_str}: {'PASSED' if gate_erel else 'FAILED'})"
         )
     logger.info(f"    • QC Gate Overall Status: {'PASSED' if qc_passed else 'FAILED'}")
     logger.info("-" * 78)
@@ -1104,6 +1283,7 @@ def evaluate_delta_nep_quality_control(
             "max_fc_path_error_meV": eff_fc_gate_meV,
             "max_fc_path_error_meV_per_atom": per_atom_fc_gate,
             "max_erel_error_pct": config.max_erel_error_pct,
+            "max_erel_error_meV": float(max_erel_meV) if max_erel_meV is not None else None,
             "max_small_displacement_force_rmse_eV_A": config.max_small_displacement_force_rmse_eV_A,
         },
         "gates": {
