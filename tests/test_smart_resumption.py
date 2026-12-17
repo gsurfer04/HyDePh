@@ -150,14 +150,23 @@ def test_smart_resumption_and_budget_allocation(tmp_path):
 
      JOB DONE.
 """)
-        # Matching pw.in
+        # Matching pw.in (consistent with cfg parameters)
         (cdir / "pw.in").write_text(f"""
 &CONTROL
 /
 &SYSTEM
+  ecutwfc = 45.0,
+  ecutrho = 360.0,
+  nspin = 2,
+  tot_magnetization = 1,
+  tot_charge = 0.0,
+  occupations = 'fixed'
 /
 &ELECTRONS
 /
+ATOMIC_SPECIES
+  Li 6.9400 Li.upf
+  Cl 35.4500 Cl.upf
 ATOMIC_POSITIONS (angstrom)
 Li   {atoms.positions[0][0]:14.8f} {atoms.positions[0][1]:14.8f} {atoms.positions[0][2]:14.8f}
 Cl   {atoms.positions[1][0]:14.8f} {atoms.positions[1][1]:14.8f} {atoms.positions[1][2]:14.8f}

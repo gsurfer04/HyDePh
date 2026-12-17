@@ -23,8 +23,10 @@ from .calculator import HybridDefectCalculator, PairedDefectCalculator
 from .lineshape import LineshapeEngine
 from .provenance import (
     write_stage_manifest,
+    verify_stage_manifest,
     update_incremental_provenance,
     calculate_file_sha256,
+    compute_atoms_hash,
     generate_provenance_manifest,
     write_provenance,
 )
@@ -246,9 +248,94 @@ def run_pipeline(
     eff_to_stage = int(to_stage) if to_stage is not None else 6
     force_stages = parse_stage_arg(force_stage)
 
-    # Configure centralized logging to file and console
+    # Configure centralized logging to file and console; detach newly-added FileHandler on exit
     log_path = os.path.join(config.workspace_dir, "hydeph.log")
+    pkg_logger = logging.getLogger("hydeph")
+    norm_log = os.path.normcase(os.path.abspath(log_path))
+    had_log_handler = any(
+        isinstance(h, logging.FileHandler) and os.path.normcase(os.path.abspath(h.baseFilename)) == norm_log
+        for h in pkg_logger.handlers
+    )
     setup_logging(log_file=log_path)
+
+    def _record_or_verify_stage_manifest(
+        stage_idx: int,
+        inputs_dict: Dict[str, Any],
+        output_files: List[str],
+        prov_payload: Dict[str, Any],
+        was_executed: bool,
+    ) -> None:
+        manifest_path = os.path.join(config.workspace_dir, f"stage_{stage_idx}_manifest.json")
+        cfg_dict = config.to_dict()
+        if was_executed or not os.path.isfile(manifest_path):
+            write_stage_manifest(config.workspace_dir, stage_idx, cfg_dict, inputs_dict, output_files=output_files)
+            update_incremental_provenance(config.workspace_dir, stage_idx, prov_payload)
+        elif not verify_stage_manifest(config.workspace_dir, stage_idx, cfg_dict, inputs_dict, required_outputs=output_files):
+            logger.warning(
+                f"[!] Notice: Upstream configuration or inputs changed since Stage {stage_idx} manifest was recorded. "
+                f"Run with --from-stage {stage_idx} or --force-stage {stage_idx} to refresh."
+            )
+
+    try:
+        return _run_pipeline_body(
+            config=config,
+            eff_max_dft=eff_max_dft,
+            eff_n_procs=eff_n_procs,
+            eff_n_workers=eff_n_workers,
+            from_stage=from_stage,
+            eff_to_stage=eff_to_stage,
+            force_stages=force_stages,
+            prepare_dft_inputs=prepare_dft_inputs,
+            prepare_relaxation_inputs=prepare_relaxation_inputs,
+            t_start=t_start,
+            log_path=log_path,
+            _record_or_verify_stage_manifest=_record_or_verify_stage_manifest,
+        )
+    finally:
+        if not had_log_handler:
+            for h in list(pkg_logger.handlers):
+                if isinstance(h, logging.FileHandler) and os.path.normcase(os.path.abspath(h.baseFilename)) == norm_log:
+                    pkg_logger.removeHandler(h)
+                    try:
+                        h.flush()
+                        h.close()
+                    except Exception:
+                        pass
+
+
+def _write_hybrid_relaxed_xyz(out_path: str, atoms_in: Atoms) -> None:
+    """Atomically writes hybrid-relaxed geometry while avoiding calc/info 'energy' collisions."""
+    at_out = atoms_in.copy()
+    if atoms_in.calc is not None and "energy" in getattr(atoms_in.calc, "results", {}):
+        at_out.info["hybrid_energy_eV"] = float(atoms_in.calc.results["energy"])
+    at_out.calc = None
+    tmp_path = out_path + ".tmp"
+    try:
+        ase.io.write(tmp_path, at_out, format="extxyz")
+        os.replace(tmp_path, out_path)
+    except Exception as exc:
+        logger.warning(f"    [!] Failed to write {out_path}: {exc}")
+        if os.path.isfile(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+
+
+def _run_pipeline_body(
+    config: ToolkitConfig,
+    eff_max_dft: Optional[int],
+    eff_n_procs: int,
+    eff_n_workers: int,
+    from_stage: int,
+    eff_to_stage: int,
+    force_stages: Set[int],
+    prepare_dft_inputs: bool,
+    prepare_relaxation_inputs: bool,
+    t_start: float,
+    log_path: str,
+    _record_or_verify_stage_manifest: Any,
+) -> Dict[str, Any]:
 
     config.validate()
     config.export_resolved_manifest()
@@ -376,9 +463,15 @@ def run_pipeline(
         stage_1_inputs["pristine_cell"] = calculate_file_sha256(config.pristine_cell_path)
     if config.foundation_potential_path and os.path.isfile(config.foundation_potential_path):
         stage_1_inputs["foundation_potential"] = calculate_file_sha256(config.foundation_potential_path)
+    s1_executed = (from_stage <= 1 or 1 in force_stages)
     s1_outs = [f for f in ["relaxed_gs.xyz", "relaxed_es.xyz", "delta_scf_spec.json"] if os.path.isfile(os.path.join(config.workspace_dir, f))]
-    write_stage_manifest(config.workspace_dir, 1, config.to_dict(), stage_1_inputs, output_files=s1_outs)
-    update_incremental_provenance(config.workspace_dir, 1, {"at_gs_atoms": len(at_gs), "at_es_atoms": len(at_es), "dq_fc": dq_fc})
+    _record_or_verify_stage_manifest(
+        1,
+        stage_1_inputs,
+        s1_outs,
+        {"at_gs_atoms": len(at_gs), "at_es_atoms": len(at_es), "dq_fc": dq_fc},
+        was_executed=s1_executed,
+    )
 
     if eff_to_stage <= 1:
         logger.info(f"\n[+] Pipeline stopped after Stage 1 as requested (--to-stage {eff_to_stage}).")
@@ -396,8 +489,13 @@ def run_pipeline(
     cand_xyz = os.path.join(config.workspace_dir, "candidate_frames.xyz")
     sampler = FrameSampler(config, calc_foundation=shared_foundation)
 
-    # Proactive foundation potential bulk stability diagnostic
-    if shared_foundation is not None and config.pristine_cell_path and os.path.isfile(config.pristine_cell_path):
+    # Proactive foundation potential bulk stability diagnostic (skip on resume beyond Stage 3)
+    if (
+        (from_stage <= 3 or 2 in force_stages or 3 in force_stages)
+        and shared_foundation is not None
+        and config.pristine_cell_path
+        and os.path.isfile(config.pristine_cell_path)
+    ):
         try:
             pris_cell_diag = ase.io.read(config.pristine_cell_path)
             n_im_pris, worst_im_pris = check_foundation_bulk_stability(
@@ -434,9 +532,15 @@ def run_pipeline(
         stage_2_inputs["relaxed_gs"] = calculate_file_sha256(gs_xyz)
     if os.path.isfile(es_xyz):
         stage_2_inputs["relaxed_es"] = calculate_file_sha256(es_xyz)
+    s2_executed = (from_stage <= 2 or 2 in force_stages)
     s2_outs = [f for f in ["candidate_frames.xyz", "configuration_coordinate_curve.csv", "configuration_coordinate_data.json"] if os.path.isfile(os.path.join(config.workspace_dir, f))]
-    write_stage_manifest(config.workspace_dir, 2, config.to_dict(), stage_2_inputs, output_files=s2_outs)
-    update_incremental_provenance(config.workspace_dir, 2, {"n_candidates": len(candidate_frames)})
+    _record_or_verify_stage_manifest(
+        2,
+        stage_2_inputs,
+        s2_outs,
+        {"n_candidates": len(candidate_frames)},
+        was_executed=s2_executed,
+    )
 
     # Pre-generate DFT input decks and standalone SLURM runner scripts if stopping at stage 2 or requested
     dft_inputs_res = None
@@ -529,7 +633,10 @@ def run_pipeline(
                 logger.info(f"\n[-] High-Fidelity Optical Excited State DFT Labeling (Delta-SCF, mode='all', {len(es_targets)} paired frames)...")
 
             if hasattr(qe, "label_excited_state_frames"):
-                labeled_frames_es = qe.label_excited_state_frames(es_targets, at_gs=at_gs, n_workers=eff_n_workers)
+                extra_es_kw = {"force_resample": (3 in force_stages)} if (3 in force_stages) else {}
+                labeled_frames_es = qe.label_excited_state_frames(
+                    es_targets, at_gs=at_gs, n_workers=eff_n_workers, **extra_es_kw
+                )
             else:
                 labeled_frames_es = qe.label_fc_excited_state(es_targets, at_gs=at_gs)
             ase.io.write(labeled_es_xyz, labeled_frames_es, format="extxyz")
@@ -597,9 +704,15 @@ def run_pipeline(
     stage_3_inputs = {}
     if os.path.isfile(cand_xyz):
         stage_3_inputs["candidate_frames"] = calculate_file_sha256(cand_xyz)
+    s3_executed = (from_stage <= 3 or 3 in force_stages)
     s3_outs = [f for f in ["labeled_dft_frames.xyz", "labeled_frames_es.xyz", "labeled_frames.xyz"] if os.path.isfile(os.path.join(config.workspace_dir, f))]
-    write_stage_manifest(config.workspace_dir, 3, config.to_dict(), stage_3_inputs, output_files=s3_outs)
-    update_incremental_provenance(config.workspace_dir, 3, {"n_labeled_gs": len(labeled_frames), "n_labeled_es": len(labeled_frames_es)})
+    _record_or_verify_stage_manifest(
+        3,
+        stage_3_inputs,
+        s3_outs,
+        {"n_labeled_gs": len(labeled_frames), "n_labeled_es": len(labeled_frames_es)},
+        was_executed=s3_executed,
+    )
 
     if eff_to_stage <= 3:
         logger.info(f"\n[+] Pipeline stopped after Stage 3 as requested (--to-stage {eff_to_stage}).")
@@ -618,15 +731,25 @@ def run_pipeline(
 
     if from_stage <= 4 or 4 in force_stages:
         logger.info("\n[STEP 4/6] Delta Baseline Extraction & GPU GPUMD Training...")
+        from .delta_trainer import filter_es_state_crossing_outliers, filter_gs_collision_outliers
+
         trainer = DeltaTrainer(config, calc_foundation=shared_foundation)
-        delta_frames = trainer.compute_delta_dataset(labeled_frames)
+        labeled_frames_gs_clean, dropped_gs_ids = filter_gs_collision_outliers(labeled_frames, config=config)
+        if dropped_gs_ids:
+            logger.info(
+                f"[+] Excluded {len(dropped_gs_ids)} extreme GS collision frame(s) from GS training: {dropped_gs_ids}"
+            )
+        delta_frames = trainer.compute_delta_dataset(labeled_frames_gs_clean)
+        force_retrain_4 = 4 in force_stages
         delta_pot_path = trainer.train_delta_nep(
-            delta_frames, pot_filename="nep_delta_gs.txt", subdir="delta_nep_training_gs"
+            delta_frames,
+            pot_filename="nep_delta_gs.txt",
+            subdir="delta_nep_training_gs",
+            force_retrain=force_retrain_4,
         )
 
         if labeled_frames_es:
             logger.info("\n[-] Extracting Excited-State Delta Baselines & Training ES Delta-NEP...")
-            from .delta_trainer import filter_es_state_crossing_outliers
             labeled_frames_es_clean, dropped_es_ids = filter_es_state_crossing_outliers(
                 labeled_frames, labeled_frames_es
             )
@@ -639,7 +762,10 @@ def run_pipeline(
                 labeled_frames_es_clean, shared_offset_per_atom=gs_offset
             )
             delta_pot_es_path = trainer.train_delta_nep(
-                delta_frames_es, pot_filename="nep_delta_es.txt", subdir="delta_nep_training_es"
+                delta_frames_es,
+                pot_filename="nep_delta_es.txt",
+                subdir="delta_nep_training_es",
+                force_retrain=force_retrain_4,
             )
     else:
         logger.info(f"\n[STEP 4/6] Skipping Delta Training (resuming from stage {from_stage})...")
@@ -664,9 +790,15 @@ def run_pipeline(
     stage_4_inputs = {}
     if os.path.isfile(labeled_xyz):
         stage_4_inputs["labeled_dft_frames"] = calculate_file_sha256(labeled_xyz)
+    s4_executed = (from_stage <= 4 or 4 in force_stages)
     s4_outs = [f for f in ["nep_delta_gs.txt", "nep_delta_es.txt", "nep_delta.txt", "delta_nep_parity.json", "delta_nep_qc_report.json"] if os.path.isfile(os.path.join(config.workspace_dir, f))]
-    write_stage_manifest(config.workspace_dir, 4, config.to_dict(), stage_4_inputs, output_files=s4_outs)
-    update_incremental_provenance(config.workspace_dir, 4, {"delta_pot": delta_pot_path})
+    _record_or_verify_stage_manifest(
+        4,
+        stage_4_inputs,
+        s4_outs,
+        {"delta_pot": delta_pot_path},
+        was_executed=s4_executed,
+    )
 
     if eff_to_stage <= 4:
         logger.info(f"\n[+] Pipeline stopped after Stage 4 as requested (--to-stage {eff_to_stage}).")
@@ -782,11 +914,15 @@ def run_pipeline(
         )
         at_gs = at_gs_hybrid
         at_es = at_es_hybrid
+        _write_hybrid_relaxed_xyz(os.path.join(config.workspace_dir, "relaxed_gs_hybrid.xyz"), at_gs)
+        _write_hybrid_relaxed_xyz(os.path.join(config.workspace_dir, "relaxed_es_hybrid.xyz"), at_es)
 
     # Evaluate Delta-NEP Quality Control & Gate Verification (GS)
+    from .delta_trainer import filter_gs_collision_outliers
+    labeled_frames_gs_qc, _ = filter_gs_collision_outliers(labeled_frames, config=config)
     qc_gs = evaluate_delta_nep_quality_control(
         calc_hybrid=hybrid_calc,
-        labeled_frames=labeled_frames,
+        labeled_frames=labeled_frames_gs_qc,
         at_gs=at_gs,
         at_ref=at_gs_orig,
         workspace_dir=config.workspace_dir,
@@ -822,6 +958,7 @@ def run_pipeline(
                 f"(Max disp = {es_refinement_max_displacement_A:.4f} A)"
             )
             at_es = at_es_refined
+            _write_hybrid_relaxed_xyz(os.path.join(config.workspace_dir, "relaxed_es_hybrid.xyz"), at_es)
 
         labeled_frames_es_qc, _ = filter_es_state_crossing_outliers(labeled_frames, labeled_frames_es)
         qc_es = evaluate_delta_nep_quality_control(
@@ -845,10 +982,12 @@ def run_pipeline(
     except Exception as exc:
         logger.warning(f"[!] Could not export parity plot: {exc}")
 
+    qc_passed_overall = bool(qc_gs["qc_passed"] and (qc_es["qc_passed"] if qc_es else True))
     combined_qc = {
         "ground_state": qc_gs,
         "excited_state": qc_es,
-        "qc_passed": bool(qc_gs["qc_passed"] and (qc_es["qc_passed"] if qc_es else True)),
+        "qc_passed": qc_passed_overall,
+        "all_passed": qc_passed_overall,
         # Backwards compatibility aliases
         "train_energy_rmse_meV_atom": qc_gs["train_energy_rmse_meV_atom"],
         "train_force_rmse_eV_A": qc_gs["train_force_rmse_eV_A"],
@@ -873,9 +1012,15 @@ def run_pipeline(
         stage_5_inputs["delta_pot"] = calculate_file_sha256(delta_pot_path)
     if config.foundation_potential_path and os.path.isfile(config.foundation_potential_path):
         stage_5_inputs["foundation_potential"] = calculate_file_sha256(config.foundation_potential_path)
+    s5_executed = (from_stage <= 5 or 5 in force_stages)
     s5_outs = [f for f in ["delta_nep_qc_report.json", "delta_nep_parity.png", "delta_nep_parity.json"] if os.path.isfile(os.path.join(config.workspace_dir, f))]
-    write_stage_manifest(config.workspace_dir, 5, config.to_dict(), stage_5_inputs, output_files=s5_outs)
-    update_incremental_provenance(config.workspace_dir, 5, {"status": "assembled", "qc_passed": qc_report.get("all_passed", True)})
+    _record_or_verify_stage_manifest(
+        5,
+        stage_5_inputs,
+        s5_outs,
+        {"status": "assembled", "qc_passed": qc_report.get("qc_passed", qc_report.get("all_passed", True))},
+        was_executed=s5_executed,
+    )
 
     if eff_to_stage <= 5:
         logger.info(f"\n[+] Pipeline stopped after Stage 5 as requested (--to-stage {eff_to_stage}).")
@@ -917,7 +1062,10 @@ def run_pipeline(
     prov_path = write_provenance(config.workspace_dir, manifest)
     logger.info(f"[+] Provenance manifest recorded: {prov_path}")
 
-    stage_6_inputs = {}
+    stage_6_inputs: Dict[str, Any] = {
+        "at_gs": compute_atoms_hash(at_gs),
+        "at_es": compute_atoms_hash(at_es),
+    }
     if os.path.isfile(gs_xyz):
         stage_6_inputs["relaxed_gs"] = calculate_file_sha256(gs_xyz)
     if os.path.isfile(es_xyz):

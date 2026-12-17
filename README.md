@@ -39,9 +39,9 @@ Key capabilities:
 2. **4-Phase Active Sampling**: Verifies foundation bulk dynamic stability, then generates candidate configurations across the Franck-Condon coordinate, foundation-energy-screened hybrid core/whole-supercell rattling, and high-temperature foundation MD with incremental Farthest Point Sampling (FPS).
 3. **DFT Labeling & Resumption**: Drives Quantum ESPRESSO (`pw.x` / `pw.exe`) with $\Gamma$-point real wavefunctions (`K_POINTS gamma`), fixed occupations (`occupations = 'fixed'`), atom-scaled convergence thresholds, relative pseudopotential path resolution, and fail-closed disk caching.
 4. **Constrained $\Delta\text{SCF}$ Excited States**: Automatically selects the lowest-energy in-gap excitation across spin channels from ground-state Kohn-Sham eigenvalues, detects HOMO/LUMO orbital degeneracies, applies Jahn-Teller symmetry breaking, and extracts adiabatic Zero-Phonon Line ($E_{\mathrm{ZPL}}$), absorption, emission, and Stokes shift energies.
-5. **Paired GPU $\Delta$-NEP Training**: Filters excited-state orbital-crossing and Kohn-Sham gap-collapse outliers, then fits independent ground-state and optical excited-state residuals in GPUMD with mean baseline offset subtraction ($\bar{\Delta e}_S$), automated quality control gates, and optional committee ensembles.
-6. **Large-Supercell Phonon Embedding & Acoustic Sum Rule**: Enforces the tensorial Acoustic Sum Rule ($\sum_j \Phi_{ij} = 0$) and center-of-mass translation projection, and embeds localized defect forces into host-sized phonon supercells ($L \ge 20\text{--}27\ \text{Å}$) via Alkauskas bulk+core Hessian splicing.
-7. **Paired Cumulant Anharmonic Dynamics**: Computes multi-temperature emission lineshapes using NVT thermalization followed by unperturbed NVE microcanonical molecular dynamics with the physical energy-gap cumulant generating function and Linderälv Gaussian time-domain windowing.
+5. **Paired GPU $\Delta$-NEP Training**: Filters ground-state close-contact collision outliers (`filter_gs_collision_outliers`) and excited-state orbital-crossing / Kohn-Sham gap-collapse outliers (`filter_es_state_crossing_outliers`), auto-deduces NEP hyperparameters from training data and periodic lattice geometry, and fits independent ground-state and optical excited-state residuals in GPUMD with mean baseline offset subtraction ($\bar{\Delta e}_S$), automated quality control gates, and optional committee ensembles.
+6. **Large-Supercell Phonon Embedding & Acoustic Sum Rule**: Enforces the tensorial Acoustic Sum Rule ($\sum_j \Phi_{ij} = 0$) and center-of-mass translation projection, and embeds localized defect forces into host-sized phonon supercells ($L \ge 20\text{--}27\ \text{Å}$) via process-isolated Alkauskas bulk+core Hessian splicing.
+7. **Paired Cumulant Anharmonic Dynamics**: Computes multi-temperature emission lineshapes using NVT thermalization followed by unperturbed NVE microcanonical molecular dynamics (accelerated natively on GPU via GPUMD additive `dump_observer sum` when available, with CPU fallback) using the physical energy-gap cumulant generating function and Linderälv Gaussian time-domain windowing.
 8. **1D Configuration Coordinate & Stokes Shift**: Evaluates paired potential surfaces along $\mathbf{R}(\lambda) = \mathbf{R}_{\mathrm{GS}} + \lambda (\mathbf{R}_{\mathrm{ES}} - \mathbf{R}_{\mathrm{GS}})$ to extract $\Delta Q$, asymmetric relaxation energies $\Delta E_{\mathrm{rel,GS}} \ne \Delta E_{\mathrm{rel,ES}}$, effective phonon energies $\hbar\Omega_{S}$, and Stokes shift $\Delta E_{\mathrm{Stokes}}$.
 9. **Provenance & Numerical Data Export**: Exports publication-ready figures, CSVs, `normal_modes.csv`, and `provenance.json` recording software versions, input SHA256 hashes, and execution metrics.
 
@@ -242,6 +242,7 @@ summary = run_pipeline(config)
 | `delta_scf_lumo_degeneracy` | `int` | `None` | Degeneracy of LUMO state ($1$ for singlet, $2$ for doublet, etc.) for symmetric orbital filling; auto-detected when `None`. |
 | `delta_scf_spin_channel` | `int` | `None` | Spin channel for excitation ($1$: up, $2$: down); auto-selected via lowest excitation energy when `None`. |
 | `auto_jahn_teller_distortion` | `bool` | `True` | Applies symmetry-breaking distortion (`jahn_teller_amplitude`) prior to $\Delta\text{SCF}$ relaxation when integer filling on degenerate orbitals is detected, finding the low-symmetry Jahn-Teller minimum. Fractional fillings ($e^{0.5}e^{0.5}$) preserve high symmetry. |
+| `ground_state_jahn_teller_distortion` | `str` | `"auto"` | Pre-nudges the ground-state geometry before Stage 1 relaxation to break degenerate GS symmetry (`"auto"`, `"always"`, `"never"`). |
 | `ecutwfc` | `float` | `None` | Kinetic energy cutoff for wavefunctions in Ry (auto-derived from element hardness and UPF metadata when `None`). |
 | `ecutrho` | `float` | `None` | Kinetic energy cutoff for charge density in Ry (auto-derived: $4 \times \text{ecutwfc}$ for norm-conserving, $\ge 8 \times$ for ultrasoft/PAW). |
 | `conv_thr` | `str` | `None` | SCF convergence threshold in QE (defaults to $10^{-10}\ \text{Ry/atom}$). |
@@ -278,10 +279,15 @@ summary = run_pipeline(config)
 | `nep_neurons` | `int` | `30` | Neurons in Delta-NEP hidden layer. |
 | `nep_batch` | `int` | `2000` | Batch size for Delta-NEP GPUMD training. |
 | `nep_steps` | `int` | `30000` | Training generations for Delta-NEP. |
-| `nep_cutoff_radial` | `float` | `4.5` | Radial cutoff in Å. |
-| `nep_cutoff_angular` | `float` | `3.5` | Angular cutoff in Å. |
+| `nep_cutoff_radial` | `float` or `"auto"` | `4.5` | Radial cutoff in Å (`"auto"` caps at half the shortest nonzero periodic Bravais lattice translation). |
+| `nep_cutoff_angular` | `float` or `"auto"` | `3.5` | Angular cutoff in Å (`"auto"` scales with the radial cutoff and periodic lattice translation). |
+| `nep_l_max` | `int` | `2` | Maximum angular descriptor expansion order in NEP. |
+| `nep_lambda_e` / `nep_lambda_1` / `nep_lambda_2` | `float` or `"auto"` | `"auto"` | Energy loss weight and L1/L2 regularization weights (`"auto"` adapts to dataset size and residual variance). |
+| `nep_fc_endpoint_weight` | `float` or `"auto"` | `"auto"` | Upweighting factor for Franck-Condon endpoint anchor frames (`"auto"` scales with dataset size). |
+| `nep_population` | `int` | `50` | SNES population size for GPUMD NEP training. |
 | `subtract_mean_energy_offset` | `bool` | `True` | Subtracts baseline energy offset $\bar{\Delta e}$ prior to training and restores during potential evaluation. |
 | `max_test_force_rmse_eV_A` | `float` | `0.15` | Maximum allowable test force RMSE gate before raising a validation error. |
+| `max_erel_error_pct` / `max_fc_path_error_meV_per_atom` | `float` | `15.0` / `0.5` | Franck-Condon relaxation energy error gate (relative %) and per-atom path energy error gate (meV/atom). |
 | `nep_committee_size` | `int` | `1` | Size of committee ensemble for epistemic uncertainty quantification. |
 
 ### Spectroscopy & Optical Lineshapes
@@ -294,6 +300,8 @@ summary = run_pipeline(config)
 | `anharmonic_md_steps` | `int` | `3000` | NVE production steps per trajectory ($3.0\ \text{ps}$ at `1.0 fs`) for energy-gap autocorrelation sampling. |
 | `anharmonic_n_trajectories` | `int` | `16` | Number of independent NVE trajectories for ensemble averaging ($16\text{--}24$ recommended; $48\text{--}72\ \text{ps}$ total). |
 | `anharmonic_md_surface` | `str` | `"auto"` | Born-Oppenheimer PES (`"auto"`, `"es"`, or `"gs"`) used for NVE dynamics (`"auto"` chooses `"gs"` on embedded cells and `"es"` otherwise). |
+| `anharmonic_md_backend` | `str` | `"auto"` | Anharmonic MD engine (`"auto"`, `"gpumd"`, `"cpu"`); `"auto"` uses native GPU GPUMD additive `dump_observer sum` when supported, else CPU ASE/calorine. |
+| `gpumd_executable` | `str` | `None` | Explicit path to a `gpumd` binary supporting `dump_observer sum` (auto-discovered on `PATH` when `None`). |
 | `anharmonic_planar_md` | `bool` | `False` | Clamps out-of-plane $z$ motion during anharmonic MD to model substrate-supported 2D sheets (suppresses $ZA$ thermal rippling). |
 | `anharmonic_layer_com_constraint` | `str` or `bool` | `"auto"` | Pins per-sheet center-of-mass in stacked layered crystals ($\ge 2$ vdW layers): in-plane (`"auto"`/`"xy"`) or `"xyz"` during anharmonic MD, and `(x, y, z)` during Stage 5 refinement and Stage 6 supercell relaxation. |
 | `anharmonic_md_supercell` | `str` | `"auto"` | Supercell for anharmonic MD when phonon embedding is active (`"auto"`/`"embedded"` or `"dft"` to keep MD on the smaller DFT cell). |
@@ -327,7 +335,7 @@ summary = run_pipeline(config)
 | `prepare_relaxation_inputs` | `bool` | `False` | Writes pure QE relaxation inputs and SLURM runner scripts. |
 | `prepare_dft_inputs` | `bool` | `False` | Writes pure QE candidate frame inputs and SLURM job array scripts. |
 | `parallel_hessian` | `bool` | `True` | Evaluates finite-difference supercell Hessian displacements in parallel via `ParallelVibrations`. |
-| `parallel_hessian_workers` | `int` | `None` | Worker thread count for parallel Hessian evaluation (defaults to `min(16, cpu_count)`). |
+| `parallel_hessian_workers` | `int` | `None` | Worker count for parallel Hessian evaluation (defaults to `min(16, cpu_count)`; uses spawned processes for file-backed `CPUNEP` calculators to avoid C++ thread-safety hazards). |
 
 ---
 
@@ -430,15 +438,19 @@ hydeph/
 ├── delta_trainer.py               # Baseline subtraction, GPUMD training & QC gates
 ├── calculator.py                  # HybridDefectCalculator & PairedDefectCalculator
 ├── system_profile.py              # Host stiffness sizing, Alkauskas Hessian splicing & DFT force routing
-├── lineshape.py                   # Quantum generating functions & NVE cumulant dynamics
+├── lineshape.py                   # Stage 6 LineshapeEngine orchestrator & backward-compatible exports
+├── hessian.py                     # Supercell embedding, ASR/COM projection & normal-mode analysis
+├── quantum_lineshape.py           # Spectral density, quantum generating functions & FWHM utilities
+├── anharmonic_md.py               # Multi-trajectory NVE cumulant MD (GPUMD GPU sum & CPU backends)
+├── lineshape_plotting.py          # Publication-ready harmonic, anharmonic & spectral density plots
 ├── cc_diagram.py                  # Paired 1D configuration coordinate & Stokes shift engine
-├── provenance.py                  # Environmental provenance & SHA256 manifest tracking
+├── provenance.py                  # Environmental provenance & atomic SHA256 manifest tracking
 ├── validator.py                   # Dry-run structure, valence, and spin validator
 ├── pipeline.py                    # Pipeline orchestrator with stage resumption
 └── hpc/                           # Cluster orchestration & multi-GPU dispatch
     ├── cluster_profiles.py        # System definitions (generic SLURM, Leonardo Booster/DCGP)
     ├── slurm_dispatcher.py        # SLURM script generators & Lustre synchronization
-    ├── parallel_vib.py            # Multi-threaded supercell Hessian evaluator
+    ├── parallel_vib.py            # Parallel supercell Hessian evaluator (process-isolated for C++ NEP)
     └── array_worker.py            # Headless array task executor
 benchmarks/
 ├── diamond-nvminus/               # Diamond NV- benchmark data & figures (16x3000 unified workflow)
@@ -446,6 +458,7 @@ benchmarks/
 └── NaCl/                          # NaCl F-center benchmark data & figures (16x3000 unified workflow)
 docs/
 ├── THEORY_WALKTHROUGH.md          # Theoretical formulation & literature citations
+├── COLOR_CENTER_TESTS.md          # Multi-host color-center stress-test benchmarks & summaries
 └── hpc_guide.md                   # HPC & SLURM cluster execution guide
 scripts/
 ├── run_benchmarks.py              # Benchmark execution runner

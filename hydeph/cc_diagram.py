@@ -101,12 +101,12 @@ class ConfigurationCoordinateEngine:
         try:
             f0 = at_eval.get_forces()
             proj_grad = -float(np.sum(f0 * dr))  # dE/dlambda at lambda=0
-            if proj_grad < -0.01:
+            if abs(proj_grad) > 0.01:
                 from ase.optimize import BFGS
                 opt = BFGS(at_eval, logfile=None)
                 opt.run(fmax=0.01, steps=30)
                 pos_gs = at_eval.positions.copy()
-                dr = mic_displacement(at_es.positions, pos_gs, at_gs.cell)
+                dr = mic_displacement(at_es.positions, pos_gs, at_gs.cell, pbc=at_gs.pbc)
                 dq_total = float(np.sqrt(np.sum(m[:, None] * (dr ** 2))))
                 q_grid = lambdas * dq_total
         except Exception:
@@ -115,16 +115,24 @@ class ConfigurationCoordinateEngine:
         v_ref = float(at_eval.get_potential_energy())
 
         e_gs_list = []
+        idx_zero_match = np.flatnonzero(np.abs(lambdas) < 1e-12)
+        idx_one_match = np.flatnonzero(np.abs(lambdas - 1.0) < 1e-12)
         pbar = tqdm(lambdas, desc="CC curve evaluation", unit="pt", leave=False)
-        for lam in pbar:
+        for i_pt, lam in enumerate(pbar):
+            if len(idx_zero_match) > 0 and i_pt == int(idx_zero_match[0]):
+                e_gs_list.append(0.0)
+                continue
             at_eval.set_positions(pos_gs + lam * dr)
             e_val = float(at_eval.get_potential_energy()) - v_ref
             e_gs_list.append(e_val)
 
         e_gs = np.array(e_gs_list, dtype=float)
 
-        at_eval.set_positions(pos_gs + dr)
-        e_rel_gs_eV = float(at_eval.get_potential_energy()) - v_ref
+        if len(idx_one_match) > 0:
+            e_rel_gs_eV = float(e_gs[int(idx_one_match[0])])
+        else:
+            at_eval.set_positions(pos_gs + dr)
+            e_rel_gs_eV = float(at_eval.get_potential_energy()) - v_ref
         e_rel_gs_meV = e_rel_gs_eV * 1000.0
 
         user_zpl = zpl_energy_eV if zpl_energy_eV is not None else self.config.zpl_energy_eV
@@ -192,7 +200,9 @@ class ConfigurationCoordinateEngine:
 
             idx_0 = int(np.argmin(np.abs(lambdas - 0.0)))
             idx_1 = int(np.argmin(np.abs(lambdas - 1.0)))
-            e_rel_cand_eV = float(e_es_eval[idx_0] - e_es_eval[idx_1])
+            e_es_at_0 = float(e_es_eval[int(idx_zero_match[0])]) if len(idx_zero_match) > 0 else float(e_es_eval[idx_0])
+            e_es_at_1 = float(e_es_eval[int(idx_one_match[0])]) if len(idx_one_match) > 0 else float(e_es_eval[idx_1])
+            e_rel_cand_eV = float(e_es_at_0 - e_es_at_1)
 
             # Physical validation: bound Franck-Condon excited state requires Delta E_rel,ES > 0
             if e_rel_cand_eV <= 0.005:
@@ -218,13 +228,14 @@ class ConfigurationCoordinateEngine:
                 e_rel_es_eV = e_rel_cand_eV
                 e_rel_es_meV = e_rel_es_eV * 1000.0
                 if e_zpl == 0.0 and zpl_source == "relative_reference_0eV":
-                    e_zpl = float(e_es_eval[idx_1])
+                    e_zpl = float(e_es_at_1)
                     zpl_source = "paired_potential_surface"
+                    e_es = e_es_eval
                 elif e_zpl is not None:
-                    e_es = (e_es_eval - e_es_eval[idx_1]) + e_zpl
+                    e_es = (e_es_eval - e_es_at_1) + e_zpl
                 else:
                     e_es = e_es_eval
-                e_abs_eV = float(e_es[idx_0])
+                e_abs_eV = float(e_zpl + e_rel_es_eV)
                 e_em_eV = e_zpl - e_rel_gs_eV
                 es_surface_mode = "paired_calc_es"
         else:
@@ -394,11 +405,18 @@ class ConfigurationCoordinateEngine:
                 r'$\Delta E_{\mathrm{rel,GS}} = ' + f'{e_rel_gs_meV:.0f}' + r'\ \mathrm{meV}$',
                 color='#0b559f', fontsize=9.5, ha='center', va='bottom')
 
-        q_pad = 0.08 * (q_grid[-1] - q_grid[0])
+        q_pad = 0.08 * (q_grid[-1] - q_grid[0]) if dq_total > 1e-12 else 0.1
         ax.set_xlim(q_grid[0] - q_pad, q_grid[-1] + q_pad)
 
         ax_top = ax.twiny()
-        ax_top.set_xlim(ax.get_xlim()[0] / dq_total, ax.get_xlim()[1] / dq_total)
+        if dq_total > 1e-12:
+            ax_top.set_xlim(ax.get_xlim()[0] / dq_total, ax.get_xlim()[1] / dq_total)
+        else:
+            lam_grid = cc_results.get("lambda_grid")
+            if lam_grid is not None and len(lam_grid) > 0:
+                ax_top.set_xlim(float(lam_grid[0]), float(lam_grid[-1]))
+            else:
+                ax_top.set_xlim(-0.3, 1.3)
         ax_top.set_xlabel(r'Dimensionless Coordinate $\lambda$ ($0 = \mathbf{R}_{\mathrm{GS}},\ 1 = \mathbf{R}_{\mathrm{ES}}$)', fontsize=10.5)
 
         max_e_val = max(float(np.max(e_es)), float(np.max(e_gs)), e_abs)

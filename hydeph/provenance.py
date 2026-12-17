@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import sys
 import json
+import uuid
 import hashlib
 from datetime import datetime, timezone
 import subprocess
@@ -70,6 +71,25 @@ def calculate_file_sha256(filepath: str) -> Optional[str]:
 
 
 compute_file_sha256 = calculate_file_sha256
+
+
+def _atomic_write_json(path: str, payload: Dict[str, Any], default: Any = None) -> None:
+    """Writes JSON atomically via a unique temporary file and os.replace."""
+    parent = os.path.dirname(os.path.abspath(path))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    tmp_path = f"{path}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(payload, f, indent=2, default=default)
+        os.replace(tmp_path, path)
+    except Exception:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+        raise
 
 
 def generate_provenance_manifest(
@@ -237,8 +257,7 @@ def update_incremental_provenance(
             except Exception:
                 pass
 
-    with open(prov_path, "w", encoding="utf-8") as f:
-        json.dump(existing, f, indent=2, default=str)
+    _atomic_write_json(prov_path, existing, default=str)
     return prov_path
 
 
@@ -250,8 +269,7 @@ def write_provenance(
     """Writes the provenance manifest to a JSON file."""
     os.makedirs(out_dir, exist_ok=True)
     out_path = os.path.join(out_dir, filename)
-    with open(out_path, "w", encoding="utf-8") as f:
-        json.dump(manifest, f, indent=2)
+    _atomic_write_json(out_path, manifest)
     return out_path
 
 
@@ -261,9 +279,12 @@ def compute_atoms_hash(atoms: Optional[ase.Atoms]) -> Optional[str]:
         return None
     h = hashlib.sha256()
     h.update("".join(atoms.get_chemical_symbols()).encode("utf-8"))
-    h.update(np.round(atoms.positions, decimals=5).tobytes())
+    # Normalize -0.0 to +0.0 so equivalent rounded coordinates produce identical hashes
+    pos_clean = np.round(atoms.positions, decimals=5) + 0.0
+    h.update(pos_clean.tobytes())
     if atoms.cell is not None:
-        h.update(np.round(atoms.cell.array, decimals=5).tobytes())
+        cell_clean = np.round(atoms.cell.array, decimals=5) + 0.0
+        h.update(cell_clean.tobytes())
     h.update(np.array(atoms.pbc, dtype=bool).tobytes())
     return h.hexdigest()
 
@@ -297,8 +318,7 @@ def write_stage_manifest(
         "upstream_manifest_hash": upstream_manifest_hash,
         "outputs": out_hashes,
     }
-    with open(manifest_path, "w", encoding="utf-8") as f:
-        json.dump(data, f, indent=2, default=str)
+    _atomic_write_json(manifest_path, data, default=str)
     return manifest_path
 
 

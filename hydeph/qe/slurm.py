@@ -5,9 +5,10 @@ from __future__ import annotations
 import os
 import re
 import time
+import signal
 import subprocess
 import logging
-from typing import Optional, List, Dict
+from typing import Optional, List, Dict, Any
 from ase import Atoms
 
 from .io import RY_TO_EV
@@ -88,14 +89,30 @@ def run_monitored_qe_subprocess(
     is_relax = mode in ("relax", "vc-relax")
     calc_type = "relaxation" if is_relax else "calculation"
 
+    last_file_offset = 0
+    rolling_tail = ""
+
     def _poll_log() -> None:
         nonlocal last_iter, cur_step, last_logged_bfgs_step, last_logged_iter
         nonlocal last_logged_scf_converged_step, bfgs_converged_logged, scf_converged_logged
+        nonlocal last_file_offset, rolling_tail
         if not os.path.isfile(pw_out):
             return
         try:
+            fsize = os.path.getsize(pw_out)
+            if fsize < last_file_offset:
+                last_file_offset = 0
+                rolling_tail = ""
             with open(pw_out, "r", encoding="utf-8", errors="replace") as f:
-                lines = f.readlines()
+                if last_file_offset > 0:
+                    f.seek(last_file_offset)
+                new_text = f.read()
+                last_file_offset = f.tell()
+            if not new_text and not rolling_tail:
+                return
+            if new_text:
+                rolling_tail = (rolling_tail + new_text)[-32768:]
+            lines = rolling_tail.splitlines(keepends=True)
             if not lines:
                 return
 
@@ -171,19 +188,24 @@ def run_monitored_qe_subprocess(
 
     try:
         with open(pw_out, "wb") as f_out:
-            proc = subprocess.Popen(
-                cmd_args,
-                stdout=f_out,
-                stderr=subprocess.STDOUT,
-                cwd=calc_dir,
-                env=env,
-            )
+            popen_kwargs: Dict[str, Any] = {
+                "stdout": f_out,
+                "stderr": subprocess.STDOUT,
+                "cwd": calc_dir,
+                "env": env,
+            }
+            if os.name == "posix":
+                popen_kwargs["start_new_session"] = True
+            proc = subprocess.Popen(cmd_args, **popen_kwargs)
 
             while proc.poll() is None:
                 now = time.time()
                 if timeout is not None and (now - t_start) > float(timeout):
                     try:
-                        proc.kill()
+                        if os.name == "posix":
+                            os.killpg(proc.pid, signal.SIGKILL)
+                        else:
+                            proc.kill()
                         proc.wait()
                     except Exception:
                         pass

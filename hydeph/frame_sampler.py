@@ -48,6 +48,7 @@ def farthest_point_sampling(descriptor_matrix: np.ndarray, n_select: int) -> Lis
         last_pt = D[selected[-1]]
         d = np.sum((D - last_pt) ** 2, axis=1)
         np.minimum(min_dists, d, out=min_dists)
+        min_dists[selected] = -np.inf
         selected.append(int(np.argmax(min_dists)))
 
     return selected
@@ -300,12 +301,14 @@ class FrameSampler:
 
         features = []
         n_keep = min(18, len(at_ref))
+        ref_center_pbc = at_ref.pbc
         for fr in frames:
-            disp_vecs = mic_displacement(fr.positions, center, fr.cell)
+            disp_vecs = mic_displacement(fr.positions, center, fr.cell, pbc=fr.pbc)
             dists = np.linalg.norm(disp_vecs, axis=1)
             order = np.argsort(dists)[:n_keep]
             sorted_d = dists[order]
-            dr_ref = mic_displacement(fr.positions[core_mask], at_ref.positions[core_mask], fr.cell)
+            dr_ref = mic_displacement(fr.positions[core_mask], at_ref.positions[core_mask], fr.cell, pbc=ref_center_pbc)
+            dr_ref = dr_ref - np.mean(dr_ref, axis=0)
             rms_disp = np.array([
                 float(np.sqrt(np.mean(dr_ref ** 2))),
                 float(np.max(np.linalg.norm(dr_ref, axis=1))),
@@ -313,16 +316,33 @@ class FrameSampler:
             features.append(np.concatenate([sorted_d, rms_disp]))
         return np.asarray(features, dtype=float)
 
+    @staticmethod
+    def compute_fc_lambdas(n_points: int) -> List[float]:
+        """Returns canonical Franck-Condon interpolation coordinates in priority order."""
+        base_lams = [0.0, 1.0, 0.5, -0.2, 1.2]
+        lambdas: List[float] = list(base_lams)
+        if n_points > len(base_lams):
+            n_need = n_points - len(base_lams)
+            # Sample candidate grid and skip values colliding with base_lams (e.g. 0.5 for even n_points >= 8)
+            cand_grid = np.linspace(-0.1, 1.1, n_need + 6)
+            for lam_c in cand_grid:
+                if len(lambdas) >= n_points:
+                    break
+                if all(abs(float(lam_c) - prev) > 1e-3 for prev in lambdas):
+                    lambdas.append(float(lam_c))
+        return lambdas[:max(0, int(n_points))]
+
     def sample_franck_condon_path(self, at_gs: Atoms, at_es: Atoms, n_points: int = 7) -> List[Atoms]:
         """Phase 1: Structures along the minimum-image linear optical coordinate."""
-        dr = mic_displacement(at_es.positions, at_gs.positions, at_gs.cell)
-        base_lams = [0.0, 1.0, 0.5, -0.2, 1.2]
-        extra_lams = list(np.linspace(-0.1, 1.1, max(0, n_points - len(base_lams))))
-        lambdas = base_lams + extra_lams
+        dr = mic_displacement(at_es.positions, at_gs.positions, at_gs.cell, pbc=at_gs.pbc)
+        lambdas = self.compute_fc_lambdas(n_points)
 
+        cell_interp = np.any(np.abs(np.asarray(at_es.cell) - np.asarray(at_gs.cell)) > 1e-6)
         fc_frames = []
-        for i, lam in enumerate(lambdas[:n_points]):
+        for i, lam in enumerate(lambdas):
             at = clean_candidate_atoms(at_gs)
+            if cell_interp:
+                at.set_cell((1.0 - lam) * np.asarray(at_gs.cell) + lam * np.asarray(at_es.cell), scale_atoms=False)
             at.positions = at_gs.positions + lam * dr
             label = f"fc_{i:02d}"
             at.info["sample_type"] = "franck_condon"
@@ -364,8 +384,10 @@ class FrameSampler:
 
             at = clean_candidate_atoms(ref_atoms)
             center = get_defect_center(ref_atoms)
-            dists = mic_distances(ref_atoms.positions, center, ref_atoms.cell)
+            dists = mic_distances(ref_atoms.positions, center, ref_atoms.cell, pbc=ref_atoms.pbc)
             core_mask = dists < cutoff
+            if not np.any(core_mask):
+                core_mask = np.ones(len(ref_atoms), dtype=bool)
 
             raw_sigma = get_rattle_sigma(i)
             sigma = _cap_rattle_sigma(raw_sigma, d_ref)
@@ -436,8 +458,10 @@ class FrameSampler:
 
             at = clean_candidate_atoms(ref_atoms)
             center = get_defect_center(ref_atoms)
-            dists = mic_distances(ref_atoms.positions, center, ref_atoms.cell)
+            dists = mic_distances(ref_atoms.positions, center, ref_atoms.cell, pbc=ref_atoms.pbc)
             core_mask = dists < cutoff
+            if not np.any(core_mask):
+                core_mask = np.ones(len(ref_atoms), dtype=bool)
             sigma = sigmas[i % len(sigmas)]
 
             displacements = rng.normal(0.0, sigma, at.positions.shape)
@@ -510,6 +534,8 @@ class FrameSampler:
         """Phase 3: NVT MD with the foundation potential followed by Farthest Point Sampling."""
         if n_select <= 0:
             return []
+        if self.calc_foundation is None:
+            raise RuntimeError("Foundation potential calculator (`calc_foundation`) is required for MD candidate sampling.")
         scratch_dir = os.path.join(self.config.workspace_dir, "sampler_md")
         os.makedirs(scratch_dir, exist_ok=True)
 
@@ -595,7 +621,11 @@ class FrameSampler:
                 max_excess = float(max_e) * len(init_atoms)
                 screened = []
                 for fr in traj_pool:
-                    e_fr = self._try_foundation_energy(fr)
+                    e_fr = None
+                    if fr.calc is not None and "energy" in getattr(fr.calc, "results", {}):
+                        e_fr = float(fr.calc.results["energy"])
+                    else:
+                        e_fr = self._try_foundation_energy(fr)
                     if e_fr is None or (e_fr - e_ref) <= max_excess:
                         screened.append(fr)
                 if len(screened) >= n_pick:
@@ -650,7 +680,9 @@ class FrameSampler:
         out_path = os.path.join(self.config.workspace_dir, "candidate_frames.xyz")
         force = force_resample or self.config.force_resample
 
-        from .provenance import compute_atoms_hash, write_stage_manifest, verify_stage_manifest
+        from .provenance import compute_atoms_hash, compute_file_sha256
+        pot_path = getattr(self.config, "foundation_potential_path", None)
+        found_sha = compute_file_sha256(pot_path) if (pot_path and os.path.isfile(pot_path)) else None
         stage_cfg = {
             "n_fc_frames": self.config.n_fc_frames,
             "n_phonon_frames": self.config.n_phonon_frames,
@@ -659,6 +691,10 @@ class FrameSampler:
             "n_pristine_rattle_frames": getattr(self.config, "n_pristine_rattle_frames", 0),
             "rattle_mode": getattr(self.config, "rattle_mode", "hybrid"),
             "rattle_cutoff": getattr(self.config, "rattle_cutoff", 6.0),
+            "md_temp_exploration": getattr(self.config, "md_temp_exploration", 450.0),
+            "supercell_repeat": list(getattr(self.config, "supercell_repeat", (1, 1, 1))),
+            "pristine_cell_path": getattr(self.config, "pristine_cell_path", ""),
+            "foundation_sha256": found_sha,
             "max_sample_energy_above_min_eV_atom": getattr(
                 self.config, "max_sample_energy_above_min_eV_atom", DEFAULT_MAX_SAMPLE_ENERGY_EV_ATOM
             ),
@@ -669,19 +705,24 @@ class FrameSampler:
             "at_es": compute_atoms_hash(at_es),
         }
 
-        manifest_path = os.path.join(self.config.workspace_dir, "stage_2_manifest.json")
-        has_manifest = os.path.isfile(manifest_path)
-        manifest_ok = (
-            verify_stage_manifest(
-                self.config.workspace_dir,
-                stage_idx=2,
-                config_dict=stage_cfg,
-                input_hashes=input_hashes,
-                required_outputs=["candidate_frames.xyz"],
-            )
-            if has_manifest
-            else True
-        )
+        # Use dedicated candidate_manifest.json so pipeline.py's stage_2_manifest.json never clobbers it
+        import json as _json
+        cand_manifest_path = os.path.join(self.config.workspace_dir, "candidate_manifest.json")
+        has_manifest = os.path.isfile(cand_manifest_path)
+        manifest_ok = True
+        if has_manifest:
+            try:
+                with open(cand_manifest_path, "r", encoding="utf-8") as mf:
+                    mdata = _json.load(mf)
+                manifest_ok = (mdata.get("config") == stage_cfg and mdata.get("input_hashes") == input_hashes)
+            except Exception:
+                manifest_ok = False
+
+        def _write_cand_manifest() -> None:
+            tmp_m = cand_manifest_path + ".tmp"
+            with open(tmp_m, "w", encoding="utf-8") as mf:
+                _json.dump({"config": stage_cfg, "input_hashes": input_hashes}, mf, indent=2)
+            os.replace(tmp_m, cand_manifest_path)
 
         is_cache_valid = (
             not force
@@ -707,13 +748,7 @@ class FrameSampler:
                         cleaned_cached.append(clean_fr)
                     if not has_manifest:
                         try:
-                            write_stage_manifest(
-                                self.config.workspace_dir,
-                                stage_idx=2,
-                                config_dict=stage_cfg,
-                                input_hashes=input_hashes,
-                                output_files=["candidate_frames.xyz"],
-                            )
+                            _write_cand_manifest()
                         except Exception:
                             pass
                     logger.info(f"[i] Found valid cached candidate dataset ({len(cleaned_cached)} frames) in {out_path}.")
@@ -748,13 +783,7 @@ class FrameSampler:
         tmp_out = out_path + ".tmp"
         ase.io.write(tmp_out, all_candidates, format="extxyz")
         os.replace(tmp_out, out_path)
-        write_stage_manifest(
-            self.config.workspace_dir,
-            stage_idx=2,
-            config_dict=stage_cfg,
-            input_hashes=input_hashes,
-            output_files=[out_path],
-        )
+        _write_cand_manifest()
         logger.info(f"[+] Total candidate pool assembled: {len(all_candidates)} frames (written to {out_path})")
         return all_candidates
 

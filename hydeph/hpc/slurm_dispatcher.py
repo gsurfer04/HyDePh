@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import json
 import time
+import uuid
 import socket
 import logging
 from typing import Optional, Dict, Any, List
@@ -89,7 +90,7 @@ def mark_frame_done(calc_dir: str, metadata: Optional[Dict[str, Any]] = None) ->
     """
     os.makedirs(calc_dir, exist_ok=True)
     done_file = os.path.join(calc_dir, ".done")
-    tmp_file = os.path.join(calc_dir, f".done.tmp.{os.getpid()}.{time.time()}")
+    tmp_file = os.path.join(calc_dir, f".done.tmp.{os.getpid()}.{uuid.uuid4().hex[:8]}")
 
     payload = {
         "timestamp": time.time(),
@@ -127,7 +128,14 @@ def is_frame_done(calc_dir: str) -> bool:
         True if the .done marker exists and is valid.
     """
     done_file = os.path.join(calc_dir, ".done")
-    return os.path.isfile(done_file)
+    if not os.path.isfile(done_file):
+        return False
+    try:
+        with open(done_file, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return isinstance(data, dict)
+    except Exception:
+        return False
 
 
 class SlurmDispatcher:
@@ -245,9 +253,10 @@ python -m hydeph.hpc.array_worker \\
 
 echo "[HPC Array] Task $SLURM_ARRAY_TASK_ID completed successfully at $(date)"
 """
+        os.makedirs(os.path.join(self.workspace_dir, "logs"), exist_ok=True)
         if script_output_path:
             os.makedirs(os.path.dirname(os.path.abspath(script_output_path)), exist_ok=True)
-            with open(script_output_path, "w", encoding="utf-8") as f:
+            with open(script_output_path, "w", encoding="utf-8", newline="\n") as f:
                 f.write(script_content)
             logger.info(f"[+] Saved SLURM job array script to: {script_output_path}")
 

@@ -5,6 +5,31 @@ All notable changes to HyDePh will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.14.0] - 2026-12-17
+
+### Added
+- **Modular Stage 6 Spectroscopy Architecture (`hydeph/hessian.py`, `hydeph/quantum_lineshape.py`, `hydeph/anharmonic_md.py`, `hydeph/lineshape_plotting.py`)**:
+  - Split the monolithic `hydeph/lineshape.py` into four focused submodules while preserving full backward-compatible re-exports in `hydeph/lineshape.py`.
+- **Ground-State Collision Outlier Screening (`hydeph/delta_trainer.py`, `hydeph/pipeline.py`)**:
+  - Added `filter_gs_collision_outliers` to screen unphysical close-contact / high-strain rattle frames before Stage 4/5 ground-state $\Delta$-NEP training and QC evaluation.
+- **Audit Regression Suite (`tests/test_audit_regressions.py`)**:
+  - Added regression tests covering atomic provenance writes, signed-zero coordinate hashing, non-mutating dry-run validation, process-isolated Hessian evaluation, periodic cutoff deduction, and outlier filtering (`272` passing tests).
+
+### Changed
+- **Process-Isolated Parallel Hessian Evaluation (`hydeph/hpc/parallel_vib.py`, `hydeph/system_profile.py`)**:
+  - Switched `ParallelVibrations` and `build_spliced_hessian` to a spawned `ProcessPoolExecutor` for file-backed `CPUNEP` / `HybridDefectCalculator` instances (eliminating `calorine`/NEPY C++ thread-safety segfaults on large spliced supercells such as `AlN-VN0`), with automatic threaded fallback for non-picklable calculators and persistent temporary buffer handling.
+- **Periodic Bravais Lattice Cutoff Cap & Adaptive $\Delta$-NEP Scaling (`hydeph/delta_trainer.py`)**:
+  - Updated `deduce_nep_hyperparameters` to cap automatic radial/angular cutoffs using the shortest nonzero periodic Bravais lattice translation rather than cell perpendicular heights (fixing skewed/hexagonal cells like `SiC-4H-V4plus`), and refined `lambda_e`, `lambda_1`, `fc_endpoint_weight`, and `filter_es_state_crossing_outliers` floor scaling (fixing monolayer `h-BN/C2CB_monolayer`).
+- **Atomic Provenance & Non-Mutating Dry-Run Validation (`hydeph/provenance.py`, `hydeph/validator.py`, `hydeph/config.py`)**:
+  - Made provenance and stage manifest writes atomic (`_atomic_write_json`) and normalized `-0.0` coordinates in `compute_atoms_hash`.
+  - Made `validate_workflow` non-mutating (`create_workspace=False`), added USPP/PAW `ecutrho < 8 * ecutwfc` warnings, surfaced unstable negative-curvature modes in `validate_dominant_modes_dft`, and cached UPF metadata parsing.
+
+### Fixed
+- **Hybrid Relaxed Geometry Export (`hydeph/pipeline.py`)**:
+  - Added `_write_hybrid_relaxed_xyz` to prevent 0-byte `relaxed_gs_hybrid.xyz` / `relaxed_es_hybrid.xyz` outputs on Stage 5 refinement.
+- **QE / CLI / HPC Robustness (`hydeph/qe/`, `hydeph/cli_commands.py`, `hydeph/defect_builder.py`, `hydeph/frame_sampler.py`, `hydeph/calculator.py`, `hydeph/cc_diagram.py`, `hydeph/hpc/`)**:
+  - Hardened QC table rendering in `hydeph qc`, config alias precedence (canonical keys always override deprecated synonyms), pseudopotential path resolution, and SLURM array worker / parser edge cases across the three-tier codebase audit.
+
 ## [0.13.0] - 2026-12-14
 
 ### Added

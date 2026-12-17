@@ -10,7 +10,7 @@ Thank you for your interest in contributing to HyDePh! We welcome contributions 
    cd HyDePh
    ```
 
-2. **Create and activate a virtual or conda environment (Python >= 3.9):**
+2. **Create and activate a virtual or conda environment (Python >= 3.10):**
    ```bash
    conda create -n hydeph-dev python=3.11 -y
    conda activate hydeph-dev

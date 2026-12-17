@@ -6,10 +6,15 @@ import os
 import json
 import logging
 import re
-from dataclasses import dataclass, field, fields
+import threading
+from dataclasses import dataclass, field, fields, MISSING
 from typing import List, Dict, Optional, Tuple, Any, Iterable, Set, Union
 
 logger = logging.getLogger(__name__)
+
+_UPF_META_CACHE: Dict[Tuple[str, int, int], Dict[str, Any]] = {}
+_UPF_META_CACHE_LOCK = threading.Lock()
+_DEFAULT_FIELD_VALUES_CACHE: Optional[Dict[str, Any]] = None
 
 
 def discover_pseudopotential(element: str, pseudo_dir: str) -> Optional[str]:
@@ -105,8 +110,9 @@ def resolve_pseudo_path(upf_path: str, pseudo_dir: Optional[str] = None) -> str:
     if os.path.isabs(upf_path):
         return os.path.abspath(upf_path)
 
-    # 2. If it already exists directly as a file from current working directory, return it
-    if os.path.isfile(upf_path):
+    has_dir_sep = (os.sep in upf_path) or ("/" in upf_path) or ("\\" in upf_path)
+    # If caller specified a directory path and it already exists from CWD, prefer it
+    if has_dir_sep and os.path.isfile(upf_path):
         return os.path.abspath(upf_path)
 
     norm_upf = os.path.normpath(upf_path)
@@ -114,17 +120,18 @@ def resolve_pseudo_path(upf_path: str, pseudo_dir: Optional[str] = None) -> str:
 
     if pseudo_dir:
         norm_dir = os.path.normpath(pseudo_dir)
-
         # Check if norm_upf already starts with norm_dir (e.g. norm_upf="pseudo/C.upf", norm_dir="pseudo")
         if norm_upf == norm_dir or norm_upf.startswith(norm_dir + os.sep) or norm_upf.startswith(norm_dir + "/"):
             candidates.append(norm_upf)
         else:
             candidates.append(os.path.join(pseudo_dir, upf_path))
-            # Also check if upf_path had a leading folder name matching pseudo_dir basename
             dir_base = os.path.basename(norm_dir)
             parts = norm_upf.split(os.sep)
             if len(parts) > 1 and parts[0] == dir_base:
                 candidates.append(os.path.join(pseudo_dir, *parts[1:]))
+        # Fallback to bare relative path in CWD after pseudo_dir so stray CWD files don't shadow pseudo_dir
+        if not has_dir_sep:
+            candidates.append(norm_upf)
     else:
         candidates.append(norm_upf)
 
@@ -147,6 +154,15 @@ def inspect_upf_metadata(upf_path: str) -> Dict[str, Any]:
     }
     if not upf_path or not os.path.isfile(upf_path):
         return info
+    try:
+        st = os.stat(upf_path)
+        cache_key = (os.path.abspath(upf_path), int(getattr(st, "st_mtime_ns", int(st.st_mtime * 1e9))), int(st.st_size))
+        with _UPF_META_CACHE_LOCK:
+            cached = _UPF_META_CACHE.get(cache_key)
+        if cached is not None:
+            return dict(cached)
+    except OSError:
+        cache_key = None
     try:
         header_lines = []
         with open(upf_path, "r", encoding="utf-8", errors="replace") as f:
@@ -208,6 +224,9 @@ def inspect_upf_metadata(upf_path: str) -> Dict[str, Any]:
             info["is_norm_conserving"] = True
     except Exception:
         pass
+    if cache_key is not None:
+        with _UPF_META_CACHE_LOCK:
+            _UPF_META_CACHE[cache_key] = dict(info)
     return info
 
 
@@ -863,14 +882,28 @@ class ToolkitConfig:
             self.auto_resolve_cutoffs()
 
     def __repr__(self) -> str:
-        """Returns a readable representation highlighting only non-default fields."""
-        defaults = ToolkitConfig(pristine_cell_path="")
+        """Returns a readable representation highlighting only non-default fields without side effects."""
+        global _DEFAULT_FIELD_VALUES_CACHE
+        if _DEFAULT_FIELD_VALUES_CACHE is None:
+            defaults: Dict[str, Any] = {}
+            for f in fields(ToolkitConfig):
+                if f.name.startswith("_"):
+                    continue
+                if f.default is not MISSING:
+                    defaults[f.name] = f.default
+                elif f.default_factory is not MISSING:
+                    defaults[f.name] = f.default_factory()
+            defaults["charge"] = 0.0
+            defaults["spin_multiplicity"] = 1
+            defaults["tot_magnetization"] = 0
+            _DEFAULT_FIELD_VALUES_CACHE = defaults
+
         diffs = {}
         for f in fields(self):
             if f.name.startswith("_"):
                 continue
             val = getattr(self, f.name)
-            def_val = getattr(defaults, f.name)
+            def_val = _DEFAULT_FIELD_VALUES_CACHE.get(f.name)
             if f.name == "pristine_cell_path" or val != def_val:
                 diffs[f.name] = val
         diff_str = ", ".join(f"{k}={v!r}" for k, v in diffs.items())
@@ -918,17 +951,19 @@ class ToolkitConfig:
             "cell_pressure": "press_kbar",
             "press": "press_kbar",
         }
-        normalized_data = {}
+        normalized_data: Dict[str, Any] = {}
+        # Apply deprecated synonyms first, then canonical aliases and explicit canonical keys so canonical always wins
         for k, v in data.items():
-            if k in canonical_map:
-                normalized_data[canonical_map[k]] = v
-            elif k in deprecated_synonyms:
+            if k in deprecated_synonyms:
                 canon = deprecated_synonyms[k]
                 logger.warning(
                     f"[!] Deprecation Warning: Config key '{k}' is deprecated; please use canonical name '{canon}'."
                 )
                 normalized_data[canon] = v
-            else:
+        for k, v in data.items():
+            if k in canonical_map:
+                normalized_data[canonical_map[k]] = v
+            elif k not in deprecated_synonyms:
                 normalized_data[k] = v
 
         valid_keys = {f.name for f in fields(cls) if not f.name.startswith("_")}
@@ -1011,6 +1046,24 @@ class ToolkitConfig:
                 val = data[p_field].strip()
                 if not os.path.isabs(val):
                     data[p_field] = os.path.normpath(os.path.join(cfg_dir, val))
+
+        if ("pseudo_dir" not in data or not data.get("pseudo_dir")):
+            cfg_pseudo = os.path.join(cfg_dir, "pseudo")
+            if os.path.isdir(cfg_pseudo) and not os.path.isdir("./pseudo"):
+                data["pseudo_dir"] = cfg_pseudo
+
+        if isinstance(data.get("pseudopotentials"), dict):
+            resolved_pseudos = {}
+            eff_pdir = data.get("pseudo_dir")
+            for sym, pval in data["pseudopotentials"].items():
+                if isinstance(pval, str) and pval.strip() and not os.path.isabs(pval):
+                    if ("/" in pval or "\\" in pval or os.sep in pval):
+                        cand_cfg = os.path.normpath(os.path.join(cfg_dir, pval.strip()))
+                        if os.path.isfile(cand_cfg) and not (eff_pdir and os.path.isfile(os.path.join(str(eff_pdir), pval.strip()))):
+                            resolved_pseudos[sym] = cand_cfg
+                            continue
+                resolved_pseudos[sym] = pval
+            data["pseudopotentials"] = resolved_pseudos
 
         return cls.from_dict(data)
 
@@ -1142,7 +1195,7 @@ class ToolkitConfig:
             is_nc = meta.get("is_norm_conserving")
             if is_nc is None:
                 base_low = os.path.basename(full_upf).lower()
-                if "oncv" in base_low or "nc" in base_low or "sg15" in base_low:
+                if re.search(r"(?:oncv|sg15|dojo|(?:^|[_\.\-])nc(?:pp)?(?:[_\.\-]|$))", base_low):
                     is_nc = True
                 else:
                     is_nc = False
@@ -1188,7 +1241,7 @@ class ToolkitConfig:
 
         return (float(self.ecutwfc), float(self.ecutrho))
 
-    def validate(self):
+    def validate(self, create_workspace: bool = True):
         """Validate input files and configuration options."""
         if not os.path.isfile(self.pristine_cell_path):
             raise FileNotFoundError(f"Pristine cell file not found: {self.pristine_cell_path}")
@@ -1199,7 +1252,7 @@ class ToolkitConfig:
         if self.excited_cell_path and not os.path.isfile(self.excited_cell_path):
             raise FileNotFoundError(f"Excited state cell file not found: {self.excited_cell_path}")
         
-        if not os.path.isfile(self.foundation_potential_path):
+        if not self.foundation_potential_path or not os.path.isfile(self.foundation_potential_path):
             raise FileNotFoundError(
                 f"Foundation potential not found: {self.foundation_potential_path}. "
                 "Provide a valid path to a GPUMD foundation NEP model file (e.g. nep89_20250409.txt)."
@@ -1229,25 +1282,49 @@ class ToolkitConfig:
             if not os.path.isfile(self.nep_exe):
                 raise FileNotFoundError(f"Specified GPUMD NEP executable not found: {self.nep_exe}")
 
-        if self.temperature_plot_mode.lower() not in ("combined", "individual", "both"):
+        for str_attr in (
+            "defect_type",
+            "temperature_plot_mode",
+            "excited_state_method",
+            "ground_state_relax_method",
+            "relaxation_calculation",
+            "cell_dynamics",
+            "lineshape_y_scale",
+            "dft_resume_mode",
+            "anharmonic_coupling_regime",
+            "qe_occupations",
+            "hessian_embedding_mode",
+            "spliced_bulk_potential",
+            "phonon_force_state",
+            "phonon_embedding_method",
+            "anharmonic_md_surface",
+            "anharmonic_md_backend",
+            "anharmonic_md_supercell",
+            "rattle_mode",
+        ):
+            s_val = getattr(self, str_attr, None)
+            if isinstance(s_val, str):
+                setattr(self, str_attr, s_val.strip().lower())
+
+        if self.temperature_plot_mode not in ("combined", "individual", "both"):
             raise ValueError(
                 f"Invalid temperature_plot_mode: '{self.temperature_plot_mode}'. "
                 "Must be 'combined', 'individual', or 'both'."
             )
 
-        if self.excited_state_method.lower() not in ("delta_scf", "synthetic", "spin_proxy", "file"):
+        if self.excited_state_method not in ("delta_scf", "synthetic", "spin_proxy", "file"):
             raise ValueError(
                 f"Invalid excited_state_method: '{self.excited_state_method}'. "
                 "Must be 'delta_scf', 'synthetic', 'spin_proxy', or 'file'."
             )
 
-        if self.ground_state_relax_method.lower() not in ("auto", "foundation", "dft"):
+        if self.ground_state_relax_method not in ("auto", "foundation", "dft"):
             raise ValueError(
                 f"Invalid ground_state_relax_method: '{self.ground_state_relax_method}'. "
                 "Must be 'auto', 'foundation', or 'dft'."
             )
 
-        if self.relaxation_calculation.lower() not in ("relax", "vc-relax"):
+        if self.relaxation_calculation not in ("relax", "vc-relax"):
             raise ValueError(
                 f"Invalid relaxation_calculation: '{self.relaxation_calculation}'. "
                 "Must be 'relax' or 'vc-relax'."
@@ -1361,6 +1438,7 @@ class ToolkitConfig:
                 "none",
                 "grimme-d2",
                 "dft-d",
+                "dft-d2",
                 "grimme-d3",
                 "dft-d3",
                 "tkatchenko-scheffler",
@@ -1368,6 +1446,11 @@ class ToolkitConfig:
                 "ts-vdw",
                 "mbd_vdw",
                 "xdm",
+                "vdw-df",
+                "vdw-df2",
+                "vdw-df-cx",
+                "optb88-vdw",
+                "rvv10",
             }
             if self.vdw_corr is not None and self.vdw_corr not in valid_vdw:
                 raise ValueError(
@@ -1575,7 +1658,8 @@ class ToolkitConfig:
         if not isinstance(self.acoustic_sum_rule, bool):
             raise ValueError(f"Invalid acoustic_sum_rule: {self.acoustic_sum_rule}. Must be a boolean.")
 
-        os.makedirs(self.workspace_dir, exist_ok=True)
+        if create_workspace:
+            os.makedirs(self.workspace_dir, exist_ok=True)
         return True
 
     def export_resolved_manifest(self, workspace_dir: Optional[str] = None) -> str:

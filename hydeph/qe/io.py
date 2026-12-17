@@ -218,8 +218,9 @@ def write_qe_input(
     all_nc = bool(unique_symbols) and all(meta_by_sym[s]["is_norm_conserving"] is True for s in unique_symbols)
     all_z = bool(unique_symbols) and all(meta_by_sym[s]["z_valence"] is not None for s in unique_symbols)
 
-    if getattr(config, "ecutwfc", None) is None or getattr(config, "ecutrho", None) is None:
-        config.auto_resolve_cutoffs(elements=unique_symbols)
+    with _UPF_RESOLVE_LOCK:
+        if getattr(config, "ecutwfc", None) is None or getattr(config, "ecutrho", None) is None:
+            config.auto_resolve_cutoffs(elements=unique_symbols)
 
     eff_ecutwfc = float(config.ecutwfc)
     eff_ecutrho = float(config.ecutrho)
@@ -249,7 +250,10 @@ def write_qe_input(
         tot_mag = int(tot_magnetization)
     else:
         tot_mag = int(config.spin_multiplicity - 1) if config.spin_polarized else 0
-    eff_nspin = nspin if nspin is not None else (2 if (config.spin_polarized or tot_mag > 0) else 1)
+    if constrained_occupations is not None and len(constrained_occupations) >= 2:
+        eff_nspin = 2 if nspin is None else int(nspin)
+    else:
+        eff_nspin = nspin if nspin is not None else (2 if (config.spin_polarized or tot_mag > 0) else 1)
     eff_nbnd: Optional[int] = int(config.nbnd) if getattr(config, "nbnd", None) is not None else None
 
     if all_z:
@@ -284,11 +288,13 @@ def write_qe_input(
                                 f"Auto-adjusting tot_magnetization -> {valid_mag} (spin_multiplicity={valid_mag+1})."
                             )
                     tot_mag = valid_mag
-                    try:
-                        config.tot_magnetization = valid_mag
-                        config.spin_multiplicity = valid_mag + 1
-                    except Exception:
-                        pass
+                    if tot_magnetization is None:
+                        with _UPF_RESOLVE_LOCK:
+                            try:
+                                config.tot_magnetization = valid_mag
+                                config.spin_multiplicity = valid_mag + 1
+                            except Exception:
+                                pass
 
         if eff_nbnd is None and abs(total_nelec - nelec_int) < 1e-4 and nelec_int > 0:
             n_occ_max = (nelec_int + abs(tot_mag)) // 2 if eff_nspin == 2 else (nelec_int + 1) // 2
@@ -392,8 +398,7 @@ def write_qe_input(
   ecutwfc = {eff_ecutwfc},
   ecutrho = {eff_ecutrho},
   nosym = .true.,
-  nspin = {eff_nspin},
-  tot_magnetization = {tot_mag},
+  nspin = {eff_nspin},{chr(10) + f"  tot_magnetization = {tot_mag}," if eff_nspin == 2 else ""}
   tot_charge = {config.tot_charge},{hybrid_lines}
 {occ_lines}
 /
@@ -628,6 +633,8 @@ def check_pw_in_matches_atoms(
         species = []
         in_cell = False
         cell_vecs = []
+        cell_unit = "angstrom"
+        cell_scale_alat: Optional[float] = None
         pos_unit = "angstrom"
 
         for line in lines:
@@ -635,6 +642,19 @@ def check_pw_in_matches_atoms(
             if "CELL_PARAMETERS" in line_str.upper():
                 in_cell = True
                 in_pos = False
+                c_low = line_str.lower()
+                if "bohr" in c_low:
+                    cell_unit = "bohr"
+                elif "alat" in c_low:
+                    cell_unit = "alat"
+                    m_celldm = re.search(r"celldm\(1\)\s*=\s*([-\d.EeDd+]+)", text, re.IGNORECASE)
+                    if m_celldm:
+                        try:
+                            cell_scale_alat = float(m_celldm.group(1).replace("d", "e").replace("D", "e")) * Bohr
+                        except ValueError:
+                            cell_scale_alat = None
+                else:
+                    cell_unit = "angstrom"
                 continue
             if in_cell:
                 if line_str.startswith("/") or line_str.startswith("&") or "ATOMIC" in line_str.upper():
@@ -674,9 +694,23 @@ def check_pw_in_matches_atoms(
         if species != list(atoms.get_chemical_symbols()):
             return False
 
+        # Convert parsed cell vectors to Angstroms before matching positions / cell
+        cell_arr_parsed: Optional[np.ndarray] = None
+        if len(cell_vecs) == 3:
+            cell_arr_parsed = np.array(cell_vecs, dtype=float)
+            if cell_unit == "bohr":
+                cell_arr_parsed = cell_arr_parsed * Bohr
+            elif cell_unit == "alat":
+                if cell_scale_alat is not None:
+                    cell_arr_parsed = cell_arr_parsed * cell_scale_alat
+                elif atoms.cell is not None:
+                    cell_arr_parsed = cell_arr_parsed * float(np.linalg.norm(atoms.cell[0]))
+                else:
+                    cell_arr_parsed = cell_arr_parsed * Bohr
+
         # Convert coords to Cartesian Angstroms based on pos_unit
         coords_arr = np.array(coords, dtype=float)
-        cell_mat = atoms.cell.array if (atoms.cell is not None and atoms.pbc.any()) else (np.array(cell_vecs) if len(cell_vecs) == 3 else np.eye(3))
+        cell_mat = atoms.cell.array if (atoms.cell is not None and atoms.pbc.any()) else (cell_arr_parsed if cell_arr_parsed is not None else np.eye(3))
         if pos_unit == "crystal":
             coords_cart = np.dot(coords_arr, cell_mat)
         elif pos_unit == "bohr":
@@ -696,8 +730,8 @@ def check_pw_in_matches_atoms(
                 return False
 
         # Match cell vectors if parsed and atoms has a cell
-        if len(cell_vecs) == 3 and atoms.cell is not None and atoms.pbc.any():
-            cell_diff = np.abs(np.array(cell_vecs) - atoms.cell.array)
+        if cell_arr_parsed is not None and atoms.cell is not None and atoms.pbc.any():
+            cell_diff = np.abs(cell_arr_parsed - atoms.cell.array)
             if np.max(cell_diff) >= tol:
                 return False
 
@@ -709,10 +743,21 @@ def check_pw_in_matches_atoms(
                 if not m_wfc or abs(float(m_wfc.group(1).replace("d", "e").replace("D", "e")) - float(config.ecutwfc)) > 1e-3:
                     return False
 
-            # 2. ecutrho
+            # 2. ecutrho (Norm-Conserving pseudopotentials always use 4 * ecutwfc in write_qe_input)
             if getattr(config, "ecutrho", None) is not None:
                 m_rho = re.search(r"ecutrho\s*=\s*([-\d.EeDd+]+)", text, re.IGNORECASE)
-                if not m_rho or abs(float(m_rho.group(1).replace("d", "e").replace("D", "e")) - float(config.ecutrho)) > 1e-3:
+                exp_rho = float(config.ecutrho)
+                if getattr(config, "ecutwfc", None) is not None:
+                    syms_u = sorted(set(atoms.get_chemical_symbols()))
+                    pseudos_cfg = getattr(config, "pseudopotentials", {}) or {}
+                    upf_metas = []
+                    for sym in syms_u:
+                        u_rel = pseudos_cfg.get(sym, "")
+                        if u_rel:
+                            upf_metas.append(inspect_upf_metadata(resolve_pseudo_path(u_rel, config.pseudo_dir)).get("is_norm_conserving"))
+                    if upf_metas and len(upf_metas) == len(syms_u) and all(flag is True for flag in upf_metas):
+                        exp_rho = 4.0 * float(config.ecutwfc)
+                if not m_rho or abs(float(m_rho.group(1).replace("d", "e").replace("D", "e")) - exp_rho) > 1e-3:
                     return False
 
             # 3. tot_charge
@@ -721,11 +766,14 @@ def check_pw_in_matches_atoms(
                 if not m_chg or abs(float(m_chg.group(1).replace("d", "e").replace("D", "e")) - float(config.tot_charge)) > 1e-3:
                     return False
 
-            # 4. tot_magnetization
-            if getattr(config, "tot_magnetization", None) is not None:
-                m_mag = re.search(r"tot_magnetization\s*=\s*([-\d]+)", text, re.IGNORECASE)
-                if not m_mag or int(m_mag.group(1)) != int(config.tot_magnetization):
-                    return False
+            # 4. tot_magnetization (only required when spin-polarized)
+            m_nspin = re.search(r"nspin\s*=\s*(\d+)", text, re.IGNORECASE)
+            in_nspin = int(m_nspin.group(1)) if m_nspin else 1
+            if getattr(config, "spin_polarized", False) or in_nspin == 2:
+                if getattr(config, "tot_magnetization", None) is not None:
+                    m_mag = re.search(r"tot_magnetization\s*=\s*([-\d]+)", text, re.IGNORECASE)
+                    if not m_mag or int(m_mag.group(1)) != int(config.tot_magnetization):
+                        return False
 
             # 5. input_dft (exchange-correlation functional)
             input_dft_cfg = getattr(config, "input_dft", None)
@@ -760,40 +808,51 @@ def check_pw_in_matches_atoms(
                 m_thr = re.search(r"conv_thr\s*=\s*([-\d.EeDd+]+)", text, re.IGNORECASE)
                 if m_thr:
                     val_thr = float(m_thr.group(1).replace("d", "e").replace("D", "e"))
-                    cfg_thr = float(config.conv_thr)
+                    cfg_thr = float(str(config.conv_thr).replace("d", "e").replace("D", "e"))
                     if abs(val_thr - cfg_thr) / max(1e-15, cfg_thr) > 0.05:
                         return False
 
-            # 7. nbnd
+            # 7. nbnd (constrained Delta-SCF uses spec nbnd instead of config.nbnd)
             nbnd_cfg = getattr(config, "nbnd", None)
-            if nbnd_cfg is not None:
+            if nbnd_cfg is not None and constrained_occupations is None:
                 m_nbnd = re.search(r"nbnd\s*=\s*([-\d]+)", text, re.IGNORECASE)
                 if not m_nbnd or int(m_nbnd.group(1)) != int(nbnd_cfg):
                     return False
 
             # 8. Occupations mode
             m_occ = re.search(r"occupations\s*=\s*['\"]([^'\"]+)['\"]", text, re.IGNORECASE)
-            occ_mode_cfg = getattr(config, "occupations_mode", None)
-            if occ_mode_cfg:
+            occ_mode_cfg = getattr(config, "qe_occupations", None) or getattr(config, "occupations_mode", None)
+            if occ_mode_cfg and constrained_occupations is None:
                 exp_occ = str(occ_mode_cfg).strip().lower()
                 if not m_occ or m_occ.group(1).strip().lower() != exp_occ:
                     return False
 
-            # 9. K_POINTS
+            # 9. K_POINTS (treat K_POINTS automatic 1 1 1 as Gamma-equivalent)
             kpts_cfg = getattr(config, "kpoints", (1, 1, 1))
             is_gamma_cfg = tuple(kpts_cfg) == (1, 1, 1) or str(kpts_cfg).lower() == "gamma"
-            is_gamma_in = bool(re.search(r"K_POINTS\s+gamma", text, re.IGNORECASE))
-            if is_gamma_cfg != is_gamma_in:
-                return False
-            if not is_gamma_cfg:
-                m_kpts = re.search(r"K_POINTS\s+automatic\s*\n\s*(\d+)\s+(\d+)\s+(\d+)", text, re.IGNORECASE)
+            is_gamma_in = bool(re.search(r"K_POINTS\s*(?:\(\s*gamma\s*\)|gamma)", text, re.IGNORECASE))
+            m_kpts = re.search(
+                r"K_POINTS\s*(?:\(\s*automatic\s*\)|automatic)\s*\n\s*(\d+)\s+(\d+)\s+(\d+)",
+                text,
+                re.IGNORECASE,
+            )
+            if is_gamma_cfg:
+                is_auto_gamma = bool(m_kpts and (int(m_kpts.group(1)), int(m_kpts.group(2)), int(m_kpts.group(3))) == (1, 1, 1))
+                if not (is_gamma_in or is_auto_gamma):
+                    return False
+            else:
+                if is_gamma_in:
+                    return False
                 if not m_kpts or (int(m_kpts.group(1)), int(m_kpts.group(2)), int(m_kpts.group(3))) != tuple(kpts_cfg):
                     return False
 
-            # 10. Pseudopotential filenames in ATOMIC_SPECIES
+            # 10. Pseudopotential filenames in ATOMIC_SPECIES (only for elements in atoms)
             pseudos = getattr(config, "pseudopotentials", {}) or {}
+            atoms_syms = set(atoms.get_chemical_symbols())
             if pseudos:
                 for sym, upf_spec in pseudos.items():
+                    if sym not in atoms_syms or not upf_spec:
+                        continue
                     exp_upf_base = os.path.basename(str(upf_spec)).lower()
                     m_species = re.search(rf"^\s*{re.escape(sym)}\s+[\d.]+\s+([^\s]+)", text, re.IGNORECASE | re.MULTILINE)
                     if m_species:

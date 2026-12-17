@@ -127,8 +127,10 @@ def parse_qe_relaxation_output(
             return None, None
         if "the maximum number of steps has been reached." in text_lower:
             return None, None
-        if "convergence not achieved" in text_lower and not has_final_coords:
-            return None, None
+        if "convergence not achieved" in text_lower:
+            pos_fc = text_lower.rfind("begin final coordinates")
+            if pos_fc < 0 or "convergence not achieved" in text_lower[pos_fc:]:
+                return None, None
 
     final_positions: List[List[float]] = []
     final_cell: Optional[np.ndarray] = None
@@ -188,7 +190,9 @@ def parse_qe_relaxation_output(
         if in_final_coords:
             if "End final coordinates" in line:
                 in_final_coords = False
-                break
+                in_cell = False
+                in_pos = False
+                continue
             if "CELL_PARAMETERS" in line:
                 in_cell = True
                 in_pos = False
@@ -478,14 +482,48 @@ def parse_qe_band_gap(
         n_up_elec = int(round((nelec + tot_mag) / 2.0))
         n_dw_elec = int(round((nelec - tot_mag) / 2.0))
 
+    def _parse_band_floats(block: str) -> List[float]:
+        return [float(x) for x in re.findall(r"[-+]?\d+(?:\.\d+)?(?:[Ee][-+]?\d+)?", block)]
+
+    def _select_kpt_bands(section: str, n_occ_hint: Optional[int], ef_val: Optional[float]) -> List[float]:
+        kblocks = re.findall(
+            r"bands \(ev\):\s*(.*?)(?=\n\s*(?:k =|occupation numbers|highest occupied|the spin|the Fermi|!|total energy|Forces|End of|convergence|------ SPIN|$))",
+            section,
+            re.DOTALL | re.IGNORECASE,
+        )
+        parsed = [_parse_band_floats(kb) for kb in kblocks]
+        parsed = [kb for kb in parsed if kb]
+        if not parsed:
+            return []
+        if len(parsed) == 1:
+            return parsed[0]
+        # Multiple k-points: pick the k-point with minimum optical gap consistent with Fermi / n_occ_hint
+        best_kb = parsed[0]
+        best_gap = float("inf")
+        for kb in parsed:
+            if ef_val is not None:
+                occ = [b for b in kb if b <= ef_val + 1e-3]
+                unocc = [b for b in kb if b > ef_val + 1e-3]
+                if occ and unocc:
+                    g = unocc[0] - occ[-1]
+                    if g < best_gap:
+                        best_gap = g
+                        best_kb = kb
+            elif n_occ_hint is not None and 0 < n_occ_hint < len(kb):
+                g = kb[n_occ_hint] - kb[n_occ_hint - 1]
+                if g < best_gap:
+                    best_gap = g
+                    best_kb = kb
+        return best_kb
+
     # 1. Spin-polarized bands (nspin = 2)
-    sp_up_matches = re.findall(
-        r"------ SPIN UP ------------.*?bands \(ev\):\s*(.*?)\n\s*------ SPIN DOWN",
+    sp_up_sections = re.findall(
+        r"------ SPIN UP ------------(.*?)(?=------ SPIN DOWN)",
         text,
         re.DOTALL,
     )
-    sp_dw_matches = re.findall(
-        r"------ SPIN DOWN ----------.*?bands \(ev\):\s*(.*?)\n\s*(?:highest occupied|the spin|!|total energy|Forces|End of|convergence)",
+    sp_dw_sections = re.findall(
+        r"------ SPIN DOWN ----------(.*?)(?=highest occupied|the spin|!|total energy|Forces|End of|convergence|------ SPIN UP|\Z)",
         text,
         re.DOTALL,
     )
@@ -495,14 +533,23 @@ def parse_qe_band_gap(
         re.IGNORECASE,
     )
 
-    if sp_up_matches and sp_dw_matches:
-        u_bands = [float(x) for x in sp_up_matches[-1].split()]
-        d_bands = [float(x) for x in sp_dw_matches[-1].split()]
+    u_bands: List[float] = []
+    d_bands: List[float] = []
+    ef_up: Optional[float] = None
+    ef_dw: Optional[float] = None
 
-        ef_up, ef_dw = None, None
+    if sp_up_sections and sp_dw_sections:
         if fermi_spin:
             ef_up, ef_dw = float(fermi_spin[-1][0]), float(fermi_spin[-1][1])
 
+        u_bands = _select_kpt_bands(sp_up_sections[-1], n_up_elec, ef_up)
+        d_bands = _select_kpt_bands(sp_dw_sections[-1], n_dw_elec, ef_dw)
+
+        if not (u_bands and d_bands):
+            u_bands = []
+            d_bands = []
+
+    if u_bands and d_bands:
         # Spin UP (Channel 1)
         if ef_up is not None:
             occ_u = [b for b in u_bands if b <= ef_up + 1e-3]
@@ -567,11 +614,13 @@ def parse_qe_band_gap(
                     gap_d = lumo_d - homo_d
                     sub_homo_d = bool(n_occ_d_gs and h_exp < n_occ_d_gs)
         else:
-            if (target_spin_channel in (None, 2)) and gap_d is not None:
-                sub_d = _find_sub_homo_defect_transition(d_bands, u_bands, n_occ_d_gs, lumo_b_d, lumo_u, gap_u)
+            gap_u_orig, lumo_u_orig = gap_u, lumo_u
+            gap_d_orig, lumo_d_orig = gap_d, lumo_d
+            if (target_spin_channel in (None, 2)) and gap_d_orig is not None:
+                sub_d = _find_sub_homo_defect_transition(d_bands, u_bands, n_occ_d_gs, lumo_b_d, lumo_u_orig, gap_u_orig)
                 if sub_d is not None:
                     logger.info(
-                        f"    [Delta-SCF] Spin DOWN HOMO->LUMO gap ({gap_d:.3f} eV) is intra-manifold while band {lumo_b_d} "
+                        f"    [Delta-SCF] Spin DOWN HOMO->LUMO gap ({gap_d_orig:.3f} eV) is intra-manifold while band {lumo_b_d} "
                         f"sits in-gap; promoting from sub-HOMO band {sub_d} -> {lumo_b_d} "
                         f"(gap = {d_bands[lumo_b_d - 1] - d_bands[sub_d - 1]:.3f} eV)."
                     )
@@ -580,21 +629,21 @@ def parse_qe_band_gap(
                     gap_d = lumo_d - homo_d
                     sub_homo_d = True
                 else:
-                    sup_d = _find_super_lumo_defect_transition(d_bands, u_bands, n_occ_d_gs, lumo_b_d, gap_u)
+                    sup_d = _find_super_lumo_defect_transition(d_bands, u_bands, n_occ_d_gs, lumo_b_d, gap_u_orig)
                     if sup_d is not None:
                         logger.info(
-                            f"    [Delta-SCF] Spin DOWN HOMO->LUMO gap ({gap_d:.3f} eV) is intra-JT split; "
+                            f"    [Delta-SCF] Spin DOWN HOMO->LUMO gap ({gap_d_orig:.3f} eV) is intra-JT split; "
                             f"promoting to upper defect band {homo_b_d} -> {sup_d} "
                             f"(gap = {d_bands[sup_d - 1] - homo_d:.3f} eV)."
                         )
                         lumo_b_d = sup_d
                         lumo_d = d_bands[sup_d - 1]
                         gap_d = lumo_d - homo_d
-            if (target_spin_channel in (None, 1)) and gap_u is not None:
-                sub_u = _find_sub_homo_defect_transition(u_bands, d_bands, n_occ_u_gs, lumo_b_u, lumo_d, gap_d)
+            if (target_spin_channel in (None, 1)) and gap_u_orig is not None:
+                sub_u = _find_sub_homo_defect_transition(u_bands, d_bands, n_occ_u_gs, lumo_b_u, lumo_d_orig, gap_d_orig)
                 if sub_u is not None:
                     logger.info(
-                        f"    [Delta-SCF] Spin UP HOMO->LUMO gap ({gap_u:.3f} eV) is intra-manifold while band {lumo_b_u} "
+                        f"    [Delta-SCF] Spin UP HOMO->LUMO gap ({gap_u_orig:.3f} eV) is intra-manifold while band {lumo_b_u} "
                         f"sits in-gap; promoting from sub-HOMO band {sub_u} -> {lumo_b_u} "
                         f"(gap = {u_bands[lumo_b_u - 1] - u_bands[sub_u - 1]:.3f} eV)."
                     )
@@ -603,10 +652,10 @@ def parse_qe_band_gap(
                     gap_u = lumo_u - homo_u
                     sub_homo_u = True
                 else:
-                    sup_u = _find_super_lumo_defect_transition(u_bands, d_bands, n_occ_u_gs, lumo_b_u, gap_d)
+                    sup_u = _find_super_lumo_defect_transition(u_bands, d_bands, n_occ_u_gs, lumo_b_u, gap_d_orig)
                     if sup_u is not None:
                         logger.info(
-                            f"    [Delta-SCF] Spin UP HOMO->LUMO gap ({gap_u:.3f} eV) is intra-JT split; "
+                            f"    [Delta-SCF] Spin UP HOMO->LUMO gap ({gap_u_orig:.3f} eV) is intra-JT split; "
                             f"promoting to upper defect band {homo_b_u} -> {sup_u} "
                             f"(gap = {u_bands[sup_u - 1] - homo_u:.3f} eV)."
                         )
@@ -735,15 +784,19 @@ def parse_qe_band_gap(
             }
 
     # 2. Non-spin-polarized bands (nspin = 1)
-    single_bands = re.findall(
-        r"(?:End of self-consistent calculation|End of band structure calculation).*?bands \(ev\):\s*(.*?)\n\s*(?:the Fermi|highest|!|Forces)",
+    single_sections = re.findall(
+        r"(?:End of self-consistent calculation|End of band structure calculation)(.*?)(?=the Fermi|highest|!|Forces|JOB DONE|\Z)",
         text,
         re.DOTALL,
     )
     single_fermi = re.findall(r"the Fermi energy is\s+([-\d\.]+)\s+ev", text, re.IGNORECASE)
-    if single_bands:
-        bands = [float(x) for x in single_bands[-1].split()]
-        if single_fermi:
+    if single_sections:
+        ef_s = float(single_fermi[-1]) if single_fermi else None
+        n_occ_hint_s = int(round(nelec / 2.0)) if nelec is not None else None
+        bands = _select_kpt_bands(single_sections[-1], n_occ_hint_s, ef_s)
+        if not bands:
+            bands = []
+        if bands and single_fermi:
             ef = float(single_fermi[-1])
             occ = [b for b in bands if b <= ef + 1e-3]
             unocc = [b for b in bands if b > ef + 1e-3]
@@ -751,6 +804,10 @@ def parse_qe_band_gap(
             if occ and unocc:
                 homo_b = int(expected_homo_band) if expected_homo_band is not None else len(occ)
                 lumo_b = int(expected_lumo_band) if expected_lumo_band is not None else (len(occ) + 1)
+                if expected_homo_band is None and expected_lumo_band is None and (bands[lumo_b - 1] - bands[homo_b - 1]) < 0.35:
+                    sup_s = _find_super_lumo_defect_transition(bands, None, n_occ_gs, lumo_b, None)
+                    if sup_s is not None:
+                        lumo_b = sup_s
                 if 1 <= homo_b < lumo_b <= len(bands):
                     gap_v = bands[lumo_b - 1] - bands[homo_b - 1]
                     if expected_homo_band is not None or expected_lumo_band is not None or gap_v > 0.05:
@@ -788,46 +845,53 @@ def parse_qe_band_gap(
                             "level_diagram": diagram_str,
                             "bands": bands,
                         }
-        elif nelec is not None:
+        elif bands and nelec is not None:
             n_occ = int(round(nelec / 2.0))
             if 0 < n_occ < len(bands):
-                homo_val = bands[n_occ - 1]
-                lumo_val = bands[n_occ]
-                homo_b = n_occ
-                lumo_b = n_occ + 1
-                gap_v = lumo_val - homo_val
-                min_b = max(1, homo_b - 3)
-                max_b = min(len(bands), lumo_b + 3)
-                diag_lines = [
-                    "+------+------------------------+",
-                    "| Band | Energy (eV)  Occ  Note |",
-                    "+------+------------------------+",
-                ]
-                for b in range(min_b, max_b + 1):
-                    val = bands[b - 1]
-                    occ_str = "[X]" if b <= homo_b else "[ ]"
-                    tag = " (HOMO)" if b == homo_b else (" (LUMO)" if b == lumo_b else "")
-                    diag_lines.append(f"| {b:4d} | {val:+7.3f} eV {occ_str}{tag:<7s} |")
-                diag_lines.append("+------+------------------------+")
-                diag_lines.append(f"Candidate Optical Transition: Band {homo_b} -> {lumo_b} | Gap = {gap_v:.3f} eV")
-                diagram_str = "\n".join(diag_lines)
-                logger.info(f"\n[+] In-Gap Level Diagram (Delta-SCF Candidate Bands):\n{diagram_str}")
-                return {
-                    "gap_eV": gap_v,
-                    "homo_eV": homo_val,
-                    "lumo_eV": lumo_val,
-                    "fermi_eV": (homo_val + lumo_val) / 2.0,
-                    "spin": "down",
-                    "spin_channel": 2,
-                    "homo_band": homo_b,
-                    "homo_degeneracy": 1,
-                    "lumo_band": lumo_b,
-                    "lumo_degeneracy": 1,
-                    "nbnd": len(bands),
-                    "nelec": nelec,
-                    "level_diagram": diagram_str,
-                    "bands": bands,
-                }
+                homo_b = int(expected_homo_band) if expected_homo_band is not None else n_occ
+                lumo_b = int(expected_lumo_band) if expected_lumo_band is not None else (n_occ + 1)
+                if expected_homo_band is None and expected_lumo_band is None and (bands[lumo_b - 1] - bands[homo_b - 1]) < 0.35:
+                    sup_s = _find_super_lumo_defect_transition(bands, None, n_occ, lumo_b, None)
+                    if sup_s is not None:
+                        lumo_b = sup_s
+                if 1 <= homo_b < lumo_b <= len(bands):
+                    homo_val = bands[homo_b - 1]
+                    lumo_val = bands[lumo_b - 1]
+                    gap_v = lumo_val - homo_val
+                    deg_h, deg_l = _band_degeneracy(bands, homo_b, lumo_b)
+                    min_b = max(1, homo_b - 3)
+                    max_b = min(len(bands), lumo_b + 3)
+                    diag_lines = [
+                        "+------+------------------------+",
+                        "| Band | Energy (eV)  Occ  Note |",
+                        "+------+------------------------+",
+                    ]
+                    for b in range(min_b, max_b + 1):
+                        val = bands[b - 1]
+                        occ_str = "[X]" if b <= n_occ else "[ ]"
+                        tag = " (HOMO)" if b == homo_b else (" (LUMO)" if b == lumo_b else "")
+                        diag_lines.append(f"| {b:4d} | {val:+7.3f} eV {occ_str}{tag:<7s} |")
+                    diag_lines.append("+------+------------------------+")
+                    diag_lines.append(f"Candidate Optical Transition: Band {homo_b} -> {lumo_b} | Gap = {gap_v:.3f} eV")
+                    diagram_str = "\n".join(diag_lines)
+                    logger.info(f"\n[+] In-Gap Level Diagram (Delta-SCF Candidate Bands):\n{diagram_str}")
+                    return {
+                        "gap_eV": gap_v,
+                        "homo_eV": homo_val,
+                        "lumo_eV": lumo_val,
+                        "fermi_eV": (homo_val + lumo_val) / 2.0,
+                        "spin": "down",
+                        "spin_channel": 2,
+                        "homo_band": homo_b,
+                        "homo_degeneracy": deg_h,
+                        "lumo_band": lumo_b,
+                        "lumo_degeneracy": deg_l,
+                        "sub_homo_excitation": bool(homo_b < n_occ),
+                        "nbnd": len(bands),
+                        "nelec": nelec,
+                        "level_diagram": diagram_str,
+                        "bands": bands,
+                    }
 
     # 3. Direct explicit HOMO-LUMO string fallback if reported by QE
     homo_lumo = re.findall(

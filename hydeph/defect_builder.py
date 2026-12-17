@@ -37,17 +37,22 @@ def mic_distances(positions, center, cell, pbc=True):
     return dists
 
 
+def _parse_vec3(val) -> Optional[np.ndarray]:
+    """Parses a 3-vector from list, ndarray, or serialized string representation."""
+    if val is None:
+        return None
+    if isinstance(val, str):
+        parts = [float(x) for x in val.replace("[", " ").replace("]", " ").replace(",", " ").split()]
+        return np.array(parts, dtype=float) if len(parts) == 3 else None
+    arr = np.asarray(val, dtype=float).reshape(-1)
+    return arr if arr.size == 3 else None
+
+
 def get_defect_center(atoms: Atoms) -> np.ndarray:
     """Returns the defect center stored in `atoms.info['defect_center']`, or the supercell center."""
-    val = atoms.info.get("defect_center")
-    if val is not None:
-        if isinstance(val, str):
-            parts = [float(x) for x in val.replace("[", " ").replace("]", " ").replace(",", " ").split()]
-            if len(parts) == 3:
-                return np.array(parts, dtype=float)
-        arr = np.asarray(val, dtype=float).reshape(-1)
-        if arr.size == 3:
-            return arr
+    parsed = _parse_vec3(atoms.info.get("defect_center"))
+    if parsed is not None:
+        return parsed
     return np.asarray(atoms.get_cell().sum(axis=0) / 2.0, dtype=float)
 
 
@@ -88,40 +93,41 @@ def detect_defect_sites(
     interstitials = []
     all_defect_positions = []
 
-    # 1. Check each pristine atom for vacancy or matching partner in defect
-    for i_p, at_p in enumerate(pristine):
-        if len(defect) == 0:
-            vacancies.append({"symbol": at_p.symbol, "position": at_p.position.copy(), "index": i_p})
-            all_defect_positions.append(at_p.position.copy())
-            continue
-        dists = mic_distances(defect.positions, at_p.position, cell)
-        min_d = np.min(dists)
-        if min_d > tol:
-            vacancies.append({"symbol": at_p.symbol, "position": at_p.position.copy(), "index": i_p})
-            all_defect_positions.append(at_p.position.copy())
+    # Vectorized minimum-image distance matching between pristine and defect structures
+    from ase.geometry import get_distances
 
-    # 2. Check each defect atom for substitution or interstitial match
-    for i_d, at_d in enumerate(defect):
-        if len(pristine) == 0:
+    if len(pristine) > 0 and len(defect) > 0:
+        _, d_mat = get_distances(pristine.positions, defect.positions, cell=cell, pbc=defect.pbc)
+        p_min_d = np.min(d_mat, axis=1)
+        for i_p in np.flatnonzero(p_min_d > tol):
+            pos_p = pristine.positions[i_p].copy()
+            vacancies.append({"symbol": pristine[i_p].symbol, "position": pos_p, "index": int(i_p)})
+            all_defect_positions.append(pos_p.copy())
+
+        d_min_idx = np.argmin(d_mat, axis=0)
+        d_min_d = d_mat[d_min_idx, np.arange(len(defect))]
+        for i_d in range(len(defect)):
+            pos_d = defect.positions[i_d].copy()
+            if d_min_d[i_d] > tol:
+                interstitials.append({"symbol": defect[i_d].symbol, "position": pos_d, "index": i_d})
+                all_defect_positions.append(pos_d.copy())
+            else:
+                closest_p = pristine[int(d_min_idx[i_d])]
+                if closest_p.symbol != defect[i_d].symbol:
+                    substitutions.append({
+                        "from_symbol": closest_p.symbol,
+                        "to_symbol": defect[i_d].symbol,
+                        "position": pos_d,
+                        "index": i_d,
+                    })
+                    all_defect_positions.append(pos_d.copy())
+    else:
+        for i_p, at_p in enumerate(pristine):
+            vacancies.append({"symbol": at_p.symbol, "position": at_p.position.copy(), "index": i_p})
+            all_defect_positions.append(at_p.position.copy())
+        for i_d, at_d in enumerate(defect):
             interstitials.append({"symbol": at_d.symbol, "position": at_d.position.copy(), "index": i_d})
             all_defect_positions.append(at_d.position.copy())
-            continue
-        dists = mic_distances(pristine.positions, at_d.position, cell)
-        min_idx = int(np.argmin(dists))
-        min_d = float(dists[min_idx])
-        if min_d > tol:
-            interstitials.append({"symbol": at_d.symbol, "position": at_d.position.copy(), "index": i_d})
-            all_defect_positions.append(at_d.position.copy())
-        else:
-            closest_p = pristine[min_idx]
-            if closest_p.symbol != at_d.symbol:
-                substitutions.append({
-                    "from_symbol": closest_p.symbol,
-                    "to_symbol": at_d.symbol,
-                    "position": at_d.position.copy(),
-                    "index": i_d,
-                })
-                all_defect_positions.append(at_d.position.copy())
 
     # Compute centroid using minimum image convention
     if not all_defect_positions:
@@ -190,10 +196,16 @@ def apply_jahn_teller_distortion(
     """
     at = atoms.copy()
     if defect_center is None:
-        if "defect_center" in at.info:
-            defect_center = np.asarray(at.info["defect_center"], dtype=float)
+        parsed_dc = _parse_vec3(at.info.get("defect_center"))
+        if parsed_dc is not None:
+            defect_center = parsed_dc
         elif "defect_positions" in at.info and len(at.info["defect_positions"]) > 0:
-            defect_center = np.mean(at.info["defect_positions"], axis=0)
+            dpos = np.asarray(at.info["defect_positions"], dtype=float)
+            if at.pbc is not None and at.pbc.any():
+                rel = mic_displacement(dpos, dpos[0], at.cell)
+                defect_center = dpos[0] + np.mean(rel, axis=0)
+            else:
+                defect_center = np.mean(dpos, axis=0)
         else:
             defect_center = np.mean(at.positions, axis=0)
 
@@ -213,7 +225,8 @@ def apply_jahn_teller_distortion(
     shell_mask = valid_mask & (dists <= min_d + 0.35) & (dists <= r_cutoff)
     coord_indices = [int(i) for i in np.where(shell_mask)[0]]
     if len(coord_indices) < 2:
-        coord_indices = [int(i) for i in np.argsort(dists[valid_mask])[:min(6, int(np.sum(valid_mask)))]]
+        valid_indices = np.where(valid_mask)[0]
+        coord_indices = [int(valid_indices[i]) for i in np.argsort(dists[valid_mask])[:min(6, len(valid_indices))]]
 
     if len(coord_indices) < 2:
         return at, []
@@ -520,7 +533,7 @@ class DefectBuilder:
                     init_es = None
             if init_es is None:
                 lumo_deg = getattr(self.config, "delta_scf_lumo_degeneracy", None)
-                if lumo_deg == 1 and getattr(self.config, "auto_jahn_teller_distortion", True):
+                if gs_jt is not True and lumo_deg == 1 and getattr(self.config, "auto_jahn_teller_distortion", True):
                     jt_amp = getattr(self.config, "jahn_teller_amplitude", 0.04)
                     init_es, pair = apply_jahn_teller_distortion(
                         init_gs, defect_center=center, amplitude=jt_amp
@@ -673,6 +686,10 @@ class DefectBuilder:
                     raise
                 logger.warning("    Falling back to foundation potential for Ground State relaxation...")
 
+        if self.calc_foundation is None:
+            raise RuntimeError(
+                "Foundation potential calculator is required for foundation-based ground-state relaxation."
+            )
         logger.info("\n[-] Optimizing Ground State geometry using foundation potential...")
         at_gs = defect_sc.copy()
         at_gs.calc = self.calc_foundation
@@ -720,9 +737,10 @@ class DefectBuilder:
                 return
             f_gs_es = at_gs_es.arrays.get("forces")
             if f_gs_es is not None and os.path.isfile(es_out):
-                es_last = ase.io.read(es_out, index=-1)
-                if len(es_last) == len(at_es):
-                    at_es.info["dft_optical_forces_em"] = np.asarray(f_gs_es - es_last.get_forces(), dtype=float)
+                from .qe_runner import parse_qe_output
+                _, f_es_es = parse_qe_output(es_out)
+                if f_es_es is not None and len(f_es_es) == len(at_es):
+                    at_es.info["dft_optical_forces_em"] = np.asarray(f_gs_es - f_es_es, dtype=float)
         except Exception as exc:
             logger.debug(f"[-] Optional conjugate GS SCF at R_ES skipped: {exc}")
 
@@ -774,6 +792,9 @@ class DefectBuilder:
                     m = at_gs.get_masses()
                     dq_fc = float(np.sqrt(np.sum(m[:, None] * (dr_fc ** 2))))
                     if dq_fc > 1e-5:
+                        gs_on_es_out = os.path.join(self.config.workspace_dir, "qe_gs_on_es", "pw.out")
+                        if "dft_optical_forces_em" not in cached_es.info and os.path.isfile(gs_on_es_out):
+                            self._ensure_gs_on_es_scf(cached_es)
                         logger.info(f"[i] Reusing existing relaxed excited state from {es_path} (Delta Q = {dq_fc:.4f} amu^(1/2)*A)")
                         return cached_es, dq_fc
             except Exception:
@@ -789,15 +810,18 @@ class DefectBuilder:
                     dr_fc = mic_displacement(at_rel.positions, at_gs.positions, at_gs.cell)
                     at_rel.positions = at_gs.positions + dr_fc
                     at_rel.info["defect_center"] = np.asarray(center, dtype=float)
-                    at_rel.info["es_source"] = "delta_scf"
+                    es_method_cur = getattr(self.config, "excited_state_method", "delta_scf").lower()
+                    at_rel.info["es_source"] = "spin_proxy" if es_method_cur == "spin_proxy" else "delta_scf"
+                    if "defect_positions" in at_gs.info:
+                        at_rel.info["defect_positions"] = at_gs.info["defect_positions"]
+                    gs_on_es_out = os.path.join(self.config.workspace_dir, "qe_gs_on_es", "pw.out")
+                    if os.path.isfile(gs_on_es_out):
+                        self._ensure_gs_on_es_scf(at_rel)
                     tmp_es = es_path + ".tmp.xyz"
                     ase.io.write(tmp_es, at_rel, format="extxyz")
                     os.replace(tmp_es, es_path)
                     m = at_gs.get_masses()
                     dq_fc = float(np.sqrt(np.sum(m[:, None] * (dr_fc ** 2))))
-                    gs_on_es_out = os.path.join(self.config.workspace_dir, "qe_gs_on_es", "pw.out")
-                    if os.path.isfile(gs_on_es_out):
-                        self._ensure_gs_on_es_scf(at_rel)
                     logger.info(f"[+] Discovered converged cluster excited-state relaxation at {es_out} -> cached to {es_path} (Delta Q = {dq_fc:.4f} amu^(1/2)*A)")
                     return at_rel, dq_fc
             except Exception as e:
@@ -1064,11 +1088,12 @@ class DefectBuilder:
             if norm_dr > 1e-4:
                 at_es.positions[idx] += disp_mag * (dr / norm_dr)
 
-        at_es.calc = self.calc_foundation
-        at_es.set_constraint(FixAtoms(indices=coord_indices))
-        opt = BFGS(at_es, logfile=None)
-        opt.run(fmax=0.02, steps=30)
-        at_es.set_constraint()
+        if self.calc_foundation is not None:
+            at_es.calc = self.calc_foundation
+            at_es.set_constraint(FixAtoms(indices=coord_indices))
+            opt = BFGS(at_es, logfile=None)
+            opt.run(fmax=0.02, steps=30)
+            at_es.set_constraint()
 
         dr_fc = mic_displacement(at_es.positions, at_gs.positions, at_gs.cell)
         at_es.positions = at_gs.positions + dr_fc

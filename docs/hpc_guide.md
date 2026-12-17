@@ -110,10 +110,10 @@ hydeph config.yaml --from-stage 4
 ```
 
 HyDePh automatically:
-1. Parses converged `pw.out` files from `dft_calculations/` and `dft_calculations_es/` into `labeled_dft_frames.xyz` and `labeled_frames_es.xyz` (attaching `delta_e_vert_eV` and `hole_electron_gap_eV` for ES outlier filtering).
+1. Parses converged `pw.out` files from `dft_calculations/` and `dft_calculations_es/` into `labeled_dft_frames.xyz` and `labeled_frames_es.xyz` (attaching `delta_e_vert_eV` and `hole_electron_gap_eV` for ES outlier filtering, alongside GS collision outlier screening).
 2. Extracts adiabatic $E_{\mathrm{ZPL}}$, vertical absorption/emission energies, and Stokes shift.
-3. Trains paired $\Delta$-NEP models (`nep_delta_gs.txt`, `nep_delta_es.txt`) and verifies quality control gates (Stage 4–5).
-4. Runs the unified property-aware Stage 6 spectroscopy engine: sizes the embedded phonon supercell (`phonon_supercell_repeat="auto"`), evaluates bulk+core spliced or full supercell Hessians in parallel, routes exact DFT endpoint forces (`qe_gs_on_es` / `qe_es_relax`), and computes multi-temperature harmonic and `16 × 3,000`-step NVE cumulant anharmonic optical lineshapes.
+3. Trains paired $\Delta$-NEP models (`nep_delta_gs.txt`, `nep_delta_es.txt`) with adaptive periodic-lattice cutoffs and verifies quality control gates (Stage 4–5).
+4. Runs the unified property-aware Stage 6 spectroscopy engine: sizes the embedded phonon supercell (`phonon_supercell_repeat="auto"`), evaluates bulk+core spliced or full supercell Hessians in parallel, routes exact DFT endpoint forces (`qe_gs_on_es` / `qe_es_relax`), and computes multi-temperature harmonic and `16 × 3,000`-step NVE cumulant anharmonic optical lineshapes (accelerated natively on GPU via GPUMD `dump_observer sum` when `anharmonic_md_backend="auto"` detects a compatible `gpumd` binary).
 
 ---
 
@@ -184,7 +184,7 @@ parallel_hessian: true
 parallel_hessian_workers: 16
 ```
 
-Each worker evaluates displaced structures with its own calculator instance, keeping embedded supercell Hessian evaluation under a few minutes on multi-core nodes.
+For file-backed `CPUNEP` and `HybridDefectCalculator` models, HyDePh uses a spawned `ProcessPoolExecutor` so each worker initializes its own isolated NEPY C++ instance (avoiding multi-threaded `calorine`/NEPY memory hazards on large spliced supercells), falling back to threads only for non-picklable/in-memory calculators. This keeps embedded supercell Hessian evaluation under a few minutes on multi-core nodes.
 
 ---
 

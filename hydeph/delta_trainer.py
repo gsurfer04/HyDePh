@@ -148,11 +148,20 @@ def deduce_nep_hyperparameters(delta_frames: List[Atoms], config: ToolkitConfig)
             pass
         try:
             pbc_arr = np.asarray(fr.pbc, dtype=bool)
-            lens = fr.cell.lengths()
-            p_lens = [float(lens[ax]) for ax in range(3) if (pbc_arr[ax] if len(pbc_arr) == 3 else True) and lens[ax] > 1.0]
-            if p_lens:
-                cur_min = min(p_lens)
-                min_cell_l = cur_min if min_cell_l is None else min(min_cell_l, cur_min)
+            cell_arr = np.asarray(fr.cell, dtype=float)
+            # Use shortest nonzero Bravais lattice translation along periodic axes:
+            # catches skewed/acute cells (a_i +/- a_j) without penalizing 60/120 deg hexagonal cells.
+            grid = [(-2, -1, 0, 1, 2) if (pbc_arr[ax] if len(pbc_arr) == 3 else True) else (0,) for ax in range(3)]
+            coeffs = np.array(
+                [(n0, n1, n2) for n0 in grid[0] for n1 in grid[1] for n2 in grid[2] if (n0 or n1 or n2)],
+                dtype=float,
+            )
+            if len(coeffs) > 0:
+                norms = np.linalg.norm(coeffs @ cell_arr, axis=1)
+                valid_norms = norms[norms > 1.0]
+                if len(valid_norms) > 0:
+                    cur_min = float(np.min(valid_norms))
+                    min_cell_l = cur_min if min_cell_l is None else min(min_cell_l, cur_min)
         except Exception:
             pass
 
@@ -178,14 +187,16 @@ def deduce_nep_hyperparameters(delta_frames: List[Atoms], config: ToolkitConfig)
         if val is None:
             return None
         if isinstance(val, str) and val.strip().lower() == "auto":
-            return round(float(np.clip(0.05 * (rms_f / 0.50), 0.01, 0.05)), 4) if rms_f > 0.0 else 0.05
+            return round(float(np.clip(0.05 * (rms_f / 0.50), 0.01, 0.035)), 4) if rms_f > 0.0 else 0.035
         return float(val)
 
     raw_le = getattr(config, "nep_lambda_e", "auto")
     if raw_le is None:
         lambda_e = None
     elif isinstance(raw_le, str) and raw_le.strip().lower() == "auto":
-        lambda_e = round(float(np.clip(0.25 * r_fe, 1.0, 20.0)), 3) if r_fe > 0.0 else 1.0
+        # Cap effective force scale at 0.32 eV/A so large-force / large-dE datasets do not starve force gradients
+        r_fe_bal = (min(rms_f, 0.32) / max(std_e_pa, 1e-5)) if (len(e_pa_list) > 1 and std_e_pa > 1e-6 and rms_f > 0.0) else 0.0
+        lambda_e = round(float(np.clip(0.25 * r_fe_bal, 1.0, 20.0)), 3) if r_fe_bal > 0.0 else 1.0
     else:
         lambda_e = float(raw_le)
 
@@ -196,7 +207,7 @@ def deduce_nep_hyperparameters(delta_frames: List[Atoms], config: ToolkitConfig)
 
     raw_epw = getattr(config, "nep_fc_endpoint_weight", "auto")
     if isinstance(raw_epw, str) and raw_epw.strip().lower() == "auto":
-        fc_endpoint_weight = 8.0 if r_fe > 35.0 else 4.0
+        fc_endpoint_weight = 8.0 if (r_fe > 35.0 and std_e_pa < 0.010) else 4.0
     else:
         fc_endpoint_weight = float(raw_epw)
 
@@ -297,6 +308,8 @@ def _compute_training_digest(
     l2 = rp.get("lambda_2", getattr(config, "nep_lambda_2", "auto") if config else None)
     pop = rp.get("population", getattr(config, "nep_population", 50) if config else 50)
     epw = rp.get("fc_endpoint_weight", getattr(config, "nep_fc_endpoint_weight", "auto") if config else 4.0)
+    csize = int(getattr(config, "nep_committee_size", 1)) if config else 1
+    rseed = getattr(config, "random_seed", 42) if config else 42
 
     found_hash = "none"
     if config and getattr(config, "foundation_potential_path", None):
@@ -309,11 +322,14 @@ def _compute_training_digest(
         f"neurons={neurons};batch={batch};steps={steps};n={len(delta_frames)};"
         f"rcut={r_cut};acut={a_cut};nrad={n_rad};nang={n_ang};bsize={b_size};lmax={l_max};"
         f"le={le};lf={lf};l1={l1};l2={l2};pop={pop};epw={epw};"
-        f"foundation_sha256={found_hash}"
+        f"committee={csize};seed={rseed};foundation_sha256={found_hash}"
     )
     h.update(meta_str.encode("utf-8"))
     for fr in delta_frames:
         h.update(np.asarray(fr.positions, dtype=np.float64).tobytes())
+        h.update(np.asarray(fr.cell, dtype=np.float64).tobytes())
+        h.update(np.asarray(fr.pbc, dtype=bool).tobytes())
+        h.update(",".join(fr.get_chemical_symbols()).encode("utf-8"))
         h.update(np.float64(fr.info.get("energy", 0.0)).tobytes())
         h.update(np.float64(fr.info.get("weight", 1.0)).tobytes())
         if "forces" in fr.arrays:
@@ -362,15 +378,16 @@ def filter_es_state_crossing_outliers(
     labeled_frames_es: List[Atoms],
     min_pairs: int = 8,
     z_thresh: float = 3.5,
-    min_dev_eV: float = 0.25,
+    min_dev_eV: float = 0.65,
     rel_dev_frac: float = 0.35,
     min_gap_floor_eV: float = 0.45,
     min_gap_ratio: float = 0.45,
 ) -> Tuple[List[Atoms], List[str]]:
     """Filters ES Delta-SCF orbital-crossing outliers using robust Delta E_vert MAD and KS gap collapse."""
-    if not labeled_frames_gs or not labeled_frames_es:
-        return list(labeled_frames_es), []
-
+    if not labeled_frames_es:
+        return [], []
+    if not labeled_frames_gs:
+        logger.debug("filter_es_state_crossing_outliers: no GS frames supplied; skipping Delta E_vert MAD check.")
     gs_energy_by_id: Dict[str, float] = {}
     for fr in labeled_frames_gs:
         fid = fr.info.get("frame_id")
@@ -419,11 +436,11 @@ def filter_es_state_crossing_outliers(
         mad = float(np.median(np.abs(vals - median_ev)))
         robust_std = max(1.4826 * mad, 0.05)
         dev_limit = max(min_dev_eV, rel_dev_frac * abs(median_ev), z_thresh * robust_std)
-        ev_collapse_floor = max(0.15, 0.48 * median_ev) if median_ev > 0.5 else -np.inf
+        ev_collapse_floor = max(0.15, 0.25 * median_ev) if median_ev > 0.5 else -np.inf
 
         for idx, fid, ev in matched_evert:
             fr = labeled_frames_es[idx]
-            if fr.info.get("sample_type") == "franck_condon":
+            if fr.info.get("sample_type") in ("franck_condon", "pristine_rattle") or fr.info.get("is_pristine"):
                 continue
             collapsed = ev <= ev_collapse_floor
             if collapsed or abs(ev - median_ev) > dev_limit:
@@ -439,7 +456,7 @@ def filter_es_state_crossing_outliers(
             gap_floor = max(min_gap_floor_eV, min_gap_ratio * median_gap)
             for idx, gval in gap_by_idx.items():
                 fr = labeled_frames_es[idx]
-                if fr.info.get("sample_type") == "franck_condon":
+                if fr.info.get("sample_type") in ("franck_condon", "pristine_rattle") or fr.info.get("is_pristine"):
                     continue
                 if gval <= gap_floor:
                     drop_indices.add(idx)
@@ -449,6 +466,13 @@ def filter_es_state_crossing_outliers(
                     else:
                         reasons_by_idx[idx] = gap_msg
 
+    if not drop_indices or (len(labeled_frames_es) - len(drop_indices)) < 6:
+        if drop_indices:
+            logger.warning(
+                f"    [!] Skipped filtering {len(drop_indices)} ES outlier(s) because fewer than 6 frames would remain."
+            )
+        return list(labeled_frames_es), []
+
     for idx in sorted(drop_indices):
         fid = str(labeled_frames_es[idx].info.get("frame_id", f"frame_{idx}"))
         dropped_ids.append(fid)
@@ -456,10 +480,71 @@ def filter_es_state_crossing_outliers(
             f"    [!] Filtering ES Delta-SCF state-crossing outlier '{fid}': {reasons_by_idx[idx]}"
         )
 
-    if not drop_indices or (len(labeled_frames_es) - len(drop_indices)) < 6:
-        return list(labeled_frames_es), []
-
     filtered = [fr for i, fr in enumerate(labeled_frames_es) if i not in drop_indices]
+    return filtered, dropped_ids
+
+
+def filter_gs_collision_outliers(
+    labeled_frames_gs: List[Atoms],
+    config: Optional[ToolkitConfig] = None,
+    min_frames: int = 8,
+    max_excess_eV_atom: float = 0.50,
+    min_collision_force_eV_A: float = 20.0,
+) -> Tuple[List[Atoms], List[str]]:
+    """Filters legacy extreme bond-collision rattle frames from GS training/QC (> 0.50 eV/at above min)."""
+    if len(labeled_frames_gs) < min_frames:
+        return list(labeled_frames_gs), []
+
+    cfg_max_e = getattr(config, "max_sample_energy_above_min_eV_atom", None) if config is not None else None
+    eff_max_excess = max(float(max_excess_eV_atom), 4.0 * float(cfg_max_e)) if cfg_max_e else float(max_excess_eV_atom)
+
+    e_pa_by_idx: Dict[int, float] = {}
+    for idx, fr in enumerate(labeled_frames_gs):
+        try:
+            e_val = get_frame_energy(fr)
+            nat = max(1, len(fr))
+            e_pa = float(e_val) / nat
+            if np.isfinite(e_pa):
+                e_pa_by_idx[idx] = e_pa
+        except KeyError:
+            continue
+
+    if len(e_pa_by_idx) < min_frames:
+        return list(labeled_frames_gs), []
+
+    min_e_pa = min(e_pa_by_idx.values())
+    drop_indices = set()
+    reasons_by_idx: Dict[int, str] = {}
+
+    for idx, e_pa in e_pa_by_idx.items():
+        fr = labeled_frames_gs[idx]
+        if fr.info.get("sample_type") in ("franck_condon", "pristine_rattle") or fr.info.get("is_pristine"):
+            continue
+        excess = e_pa - min_e_pa
+        if excess <= eff_max_excess:
+            continue
+        try:
+            max_f = float(np.max(np.abs(get_frame_forces(fr))))
+        except KeyError:
+            max_f = 0.0
+        if max_f >= float(min_collision_force_eV_A) or excess > 0.75:
+            drop_indices.add(idx)
+            reasons_by_idx[idx] = f"excess={excess * 1000.0:.1f} meV/atom, max|F|={max_f:.2f} eV/A"
+
+    if not drop_indices or (len(labeled_frames_gs) - len(drop_indices)) < 6:
+        if drop_indices:
+            logger.warning(
+                f"    [!] Skipped filtering {len(drop_indices)} GS collision outlier(s) because fewer than 6 frames would remain."
+            )
+        return list(labeled_frames_gs), []
+
+    dropped_ids: List[str] = []
+    for idx in sorted(drop_indices):
+        fid = str(labeled_frames_gs[idx].info.get("frame_id", f"frame_{idx}"))
+        dropped_ids.append(fid)
+        logger.warning(f"    [!] Filtering GS bond-collision outlier '{fid}': {reasons_by_idx[idx]}")
+
+    filtered = [fr for i, fr in enumerate(labeled_frames_gs) if i not in drop_indices]
     return filtered, dropped_ids
 
 
@@ -479,9 +564,11 @@ def get_frame_energy(fr: Atoms) -> float:
 
 
 def get_frame_forces(fr: Atoms) -> np.ndarray:
-    """Robustly extracts forces from an Atoms object, checking arrays, calc, and results."""
+    """Robustly extracts forces from an Atoms object, checking arrays, info, calc, and results."""
     if "forces" in fr.arrays:
         return np.asarray(fr.arrays["forces"], dtype=float)
+    if "forces" in fr.info and fr.info["forces"] is not None:
+        return np.asarray(fr.info["forces"], dtype=float)
     if fr.calc is not None:
         if hasattr(fr.calc, "results") and "forces" in fr.calc.results:
             return np.asarray(fr.calc.results["forces"], dtype=float)
@@ -538,6 +625,9 @@ class DeltaTrainer:
         shared_offset_per_atom: Optional[float] = None,
     ) -> List[Atoms]:
         """Computes Delta E and Delta F for each DFT-labeled frame relative to the foundation potential."""
+        if not labeled_frames:
+            raise RuntimeError("No labeled DFT frames supplied for Delta-NEP baseline extraction.")
+
         delta_frames = []
         logger.info("\n[-] Evaluating foundation potential to extract Delta E and Delta F...")
 
@@ -552,15 +642,21 @@ class DeltaTrainer:
                 e_base = float(fr.info["e_base"])
                 f_base = np.asarray(fr.arrays["f_base"], dtype=float)
             else:
+                if self.calc_foundation is None:
+                    raise RuntimeError(
+                        "Foundation potential calculator (`calc_foundation`) is required to compute Delta baselines."
+                    )
                 if (
                     at_eval is None
                     or len(at_eval) != len(fr)
                     or at_eval.get_chemical_symbols() != fr.get_chemical_symbols()
                 ):
                     at_eval = fr.copy()
+                    at_eval.set_constraint()
                     at_eval.calc = self.calc_foundation
                 else:
                     at_eval.set_cell(fr.cell)
+                    at_eval.set_pbc(fr.pbc)
                     at_eval.set_positions(fr.positions)
 
                 e_base = float(at_eval.get_potential_energy())
@@ -590,7 +686,7 @@ class DeltaTrainer:
                     f"({offset_per_atom * 1000.0:.1f} meV/atom)"
                 )
             else:
-                offset_per_atom = float(np.mean([fr.info["energy"] / len(fr) for fr in delta_frames]))
+                offset_per_atom = float(np.mean([fr.info["energy"] / max(1, len(fr)) for fr in delta_frames]))
                 logger.info(
                     f"[+] Subtracted baseline mean energy offset: {offset_per_atom:.4f} eV/atom "
                     f"({offset_per_atom * 1000.0:.1f} meV/atom)"
@@ -635,6 +731,38 @@ class DeltaTrainer:
             weighted_delta, test_fraction=0.20, seed=seed
         )
 
+        pot_dest = os.path.join(self.config.workspace_dir, pot_filename)
+        manifest_path = os.path.join(train_dir, "training_manifest.json")
+        force = force_retrain or self.config.force_retrain
+        effective_batch = min(self.config.nep_batch, len(train_frames))
+
+        # Check cache before overwriting train.xyz / test.xyz / nep.in on disk
+        committee_size = int(getattr(self.config, "nep_committee_size", 1))
+        pot_base, pot_ext = os.path.splitext(pot_filename)
+        committee_ok = all(
+            os.path.isfile(os.path.join(self.config.workspace_dir, f"{pot_base}_{m}{pot_ext}"))
+            for m in range(committee_size)
+        ) if committee_size > 1 else True
+
+        digest = None
+        if not force and os.path.isfile(pot_dest) and os.path.isfile(manifest_path) and committee_ok:
+            digest = _compute_training_digest(
+                weighted_delta,
+                self.config.nep_neurons,
+                effective_batch,
+                self.config.nep_steps,
+                config=self.config,
+                resolved_params=nep_hp,
+            )
+            try:
+                with open(manifest_path, "r", encoding="utf-8") as f:
+                    cached_meta = json.load(f)
+                if cached_meta.get("digest") == digest:
+                    logger.info(f"\n[i] Reusing cached Delta-NEP potential (dataset & hyperparameters unchanged): {pot_dest}")
+                    return pot_dest
+            except Exception:
+                pass
+
         ase.io.write(
             os.path.join(train_dir, "train.xyz"),
             _prepare_nep_xyz_frames(train_frames),
@@ -649,7 +777,6 @@ class DeltaTrainer:
         # Union of chemical symbols across ALL frames to handle vacancies/substitutions safely
         unique_elems = sorted(set().union(*(set(f.get_chemical_symbols()) for f in delta_frames)))
         nep_in = os.path.join(train_dir, "nep.in")
-        effective_batch = min(self.config.nep_batch, len(train_frames))
         write_delta_nep_in(
             nep_in,
             unique_elems,
@@ -668,31 +795,6 @@ class DeltaTrainer:
             lambda_2=nep_hp["lambda_2"],
             population=nep_hp["population"],
         )
-
-        pot_dest = os.path.join(self.config.workspace_dir, pot_filename)
-        manifest_path = os.path.join(train_dir, "training_manifest.json")
-        force = force_retrain or self.config.force_retrain
-
-        # Performance optimization: skip digest hashing if cached potential or manifest clearly does not exist
-        if not force and os.path.isfile(pot_dest) and os.path.isfile(manifest_path):
-            digest = _compute_training_digest(
-                weighted_delta,
-                self.config.nep_neurons,
-                effective_batch,
-                self.config.nep_steps,
-                config=self.config,
-                resolved_params=nep_hp,
-            )
-            try:
-                with open(manifest_path, "r", encoding="utf-8") as f:
-                    cached_meta = json.load(f)
-                if cached_meta.get("digest") == digest:
-                    logger.info(f"\n[i] Reusing cached Delta-NEP potential (dataset & hyperparameters unchanged): {pot_dest}")
-                    return pot_dest
-            except Exception:
-                pass
-        else:
-            digest = None
 
         logger.info(f"\n[-] Training Delta-NEP on GPU (train={len(train_frames)}, test={len(test_frames)}, steps={self.config.nep_steps})...")
         t0 = time.time()
@@ -746,8 +848,6 @@ class DeltaTrainer:
                     except Exception:
                         pass
                 stop_event.wait(0.25)
-            if last_gen < total_steps:
-                pbar.update(total_steps - last_gen)
 
         monitor_thread = threading.Thread(target=_monitor_loss, daemon=True)
         monitor_thread.start()
@@ -772,7 +872,8 @@ class DeltaTrainer:
         logger.info(f"[+] Trained Delta-NEP saved: {pot_dest}")
 
         # Save baseline energy offset sidecar
-        offset_val = getattr(self, "energy_offset_per_atom", 0.0)
+        inferred_offset = delta_frames[0].info.get("delta_energy_offset_per_atom") if delta_frames else None
+        offset_val = float(inferred_offset) if inferred_offset is not None else getattr(self, "energy_offset_per_atom", 0.0)
         offset_data = {
             "energy_offset_per_atom_eV": offset_val,
             "n_frames": len(delta_frames),
@@ -783,8 +884,6 @@ class DeltaTrainer:
             json.dump(offset_data, f, indent=2)
 
         # Committee ensemble training if committee_size > 1
-        committee_size = int(getattr(self.config, "nep_committee_size", 1))
-        pot_base, pot_ext = os.path.splitext(pot_filename)
         committee_pots: List[str] = [pot_dest]
 
         if committee_size > 1:
@@ -796,7 +895,7 @@ class DeltaTrainer:
 
             # Pin anchor frames (lambda=0, lambda=1) in all bootstrap members
             anchor_train = [fr for fr in train_frames if _is_fc_endpoint(fr)]
-            non_anchor_train = [fr for fr in train_frames if fr not in anchor_train]
+            non_anchor_train = [fr for fr in train_frames if not _is_fc_endpoint(fr)]
 
             for m in range(1, committee_size):
                 m_dir = os.path.join(train_dir, f"model_{m}")
@@ -915,11 +1014,8 @@ def plot_delta_nep_parity(
         e_te_true = np.array(test_p.get("e_true", []))
         e_te_pred = np.array(test_p.get("e_pred", []))
 
-        all_e = (
-            np.concatenate([e_tr_true, e_tr_pred, e_te_true, e_te_pred])
-            if len(e_tr_true) > 0
-            else np.array([0.0])
-        )
+        all_e_parts = [arr for arr in (e_tr_true, e_tr_pred, e_te_true, e_te_pred) if len(arr) > 0]
+        all_e = np.concatenate(all_e_parts) if all_e_parts else np.array([0.0])
         e_min = float(np.min(all_e)) - 0.05
         e_max = float(np.max(all_e)) + 0.05
 
@@ -959,11 +1055,8 @@ def plot_delta_nep_parity(
         f_te_true = np.array(test_p.get("f_true", [])).flatten()
         f_te_pred = np.array(test_p.get("f_pred", [])).flatten()
 
-        all_f = (
-            np.concatenate([f_tr_true, f_tr_pred, f_te_true, f_te_pred])
-            if len(f_tr_true) > 0
-            else np.array([-1.0, 1.0])
-        )
+        all_f_parts = [arr for arr in (f_tr_true, f_tr_pred, f_te_true, f_te_pred) if len(arr) > 0]
+        all_f = np.concatenate(all_f_parts) if all_f_parts else np.array([-1.0, 1.0])
         f_lim = max(0.5, float(np.max(np.abs(all_f))) * 1.1)
 
         ax_f.plot([-f_lim, f_lim], [-f_lim, f_lim], "k--", alpha=0.6, label="Ideal (y = x)")
@@ -1052,16 +1145,26 @@ def evaluate_delta_nep_quality_control(
 
     target_ref = at_ref if at_ref is not None else at_gs
 
+    _eval_cache: Dict[int, Tuple[float, np.ndarray]] = {}
+
+    def _eval_single_frame(fr: Atoms) -> Tuple[float, np.ndarray]:
+        key = id(fr)
+        if key not in _eval_cache:
+            at = fr.copy()
+            at.set_constraint()
+            at.calc = calc_hybrid
+            ep = float(at.get_potential_energy())
+            fp = np.asarray(at.get_forces(), dtype=float)
+            _eval_cache[key] = (ep, fp)
+        return _eval_cache[key]
+
     def _eval_frames(frames: List[Atoms]):
         e_true = []
         e_pred = []
         f_true_list = []
         f_pred_list = []
         for fr in frames:
-            at = fr.copy()
-            at.calc = calc_hybrid
-            ep = float(at.get_potential_energy())
-            fp = np.asarray(at.get_forces(), dtype=float)
+            ep, fp = _eval_single_frame(fr)
             try:
                 et = get_frame_energy(fr)
             except KeyError:
@@ -1076,9 +1179,9 @@ def evaluate_delta_nep_quality_control(
             f_pred_list.append(fp)
         e_true_arr = np.array(e_true)
         e_pred_arr = np.array(e_pred)
-        n_atoms_arr = np.array([len(f) for f in frames], dtype=float)
-        e_err_per_atom_meV = ((e_pred_arr - e_true_arr) / n_atoms_arr) * 1000.0
-        e_rmse_meV = float(np.sqrt(np.mean(e_err_per_atom_meV ** 2)))
+        n_atoms_arr = np.array([max(1, len(f)) for f in frames], dtype=float)
+        e_err_per_atom_meV = ((e_pred_arr - e_true_arr) / n_atoms_arr) * 1000.0 if len(frames) > 0 else np.empty(0)
+        e_rmse_meV = float(np.sqrt(np.mean(e_err_per_atom_meV ** 2))) if len(e_err_per_atom_meV) > 0 else 0.0
 
         f_true_all = np.concatenate(f_true_list, axis=0) if f_true_list else np.empty((0, 3))
         f_pred_all = np.concatenate(f_pred_list, axis=0) if f_pred_list else np.empty((0, 3))
@@ -1096,14 +1199,16 @@ def evaluate_delta_nep_quality_control(
     train_res = _eval_frames(train_frames)
     test_res = _eval_frames(test_frames)
 
-    # Small displacement frames force evaluation
+    # Small displacement frames force evaluation (with COM-drift removal)
     small_disp_frames = []
     if target_ref is not None:
         from .defect_builder import mic_displacement
+        ref_syms = target_ref.get_chemical_symbols()
         for fr in labeled_frames:
-            if len(fr) == len(target_ref):
+            if len(fr) == len(target_ref) and fr.get_chemical_symbols() == ref_syms:
                 try:
-                    dr = mic_displacement(fr.positions, target_ref.positions, target_ref.cell)
+                    dr = mic_displacement(fr.positions, target_ref.positions, target_ref.cell, pbc=target_ref.pbc)
+                    dr = dr - np.mean(dr, axis=0)
                     rms_dr = float(np.sqrt(np.mean(np.sum(dr ** 2, axis=1))))
                     if rms_dr <= 0.05:
                         small_disp_frames.append(fr)
@@ -1136,16 +1241,13 @@ def evaluate_delta_nep_quality_control(
             (f for f in fc_frames if abs(float(f.info.get("lambda", 999.0)) - 0.0) < 1e-4),
             min(fc_frames, key=lambda f: abs(float(f.info.get("lambda", 0.0)) - 0.0)),
         )
-        at0 = f0.copy()
-        at0.calc = calc_hybrid
-        e0_hyb = float(at0.get_potential_energy())
+        e0_hyb, _ = _eval_single_frame(f0)
         e0_dft = get_frame_energy(f0)
 
         fc_errs = []
         for fr in fc_frames:
-            at = fr.copy()
-            at.calc = calc_hybrid
-            eh = float(at.get_potential_energy()) - e0_hyb
+            eh_abs, _ = _eval_single_frame(fr)
+            eh = eh_abs - e0_hyb
             ed = get_frame_energy(fr) - e0_dft
             fc_errs.append(abs(eh - ed) * 1000.0)
         fc_max_err_meV = float(np.max(fc_errs))
@@ -1154,18 +1256,21 @@ def evaluate_delta_nep_quality_control(
         # Check lambda=1 frame
         f1 = next((f for f in fc_frames if abs(float(f.info.get("lambda", 999.0)) - 1.0) < 1e-4), None)
         if f1 is not None:
-            at1 = f1.copy()
-            at1.calc = calc_hybrid
-            erel_hyb = float(at1.get_potential_energy()) - e0_hyb
-            erel_dft = get_frame_energy(f1) - e0_dft
+            e1_hyb, _ = _eval_single_frame(f1)
+            erel_hyb = float(e1_hyb - e0_hyb)
+            erel_dft = float(get_frame_energy(f1) - e0_dft)
             erel_err_meV = float(abs(erel_hyb - erel_dft) * 1000.0)
-            erel_err_pct = float(erel_err_meV / (abs(erel_dft) * 1000.0) * 100.0) if abs(erel_dft) > 1e-5 else 0.0
+            if abs(erel_dft) > 1e-5:
+                erel_err_pct = float(erel_err_meV / (abs(erel_dft) * 1000.0) * 100.0)
+            else:
+                erel_err_pct = 0.0 if erel_err_meV <= 1e-6 else float("inf")
 
-    # Residual force at post-refinement equilibrium
+    # Residual force magnitude at post-refinement equilibrium
     at_eval = at_gs.copy()
+    at_eval.set_constraint()
     at_eval.calc = calc_hybrid
     res_f = np.asarray(at_eval.get_forces(), dtype=float)
-    calc_res_force = float(np.abs(res_f).max())
+    calc_res_force = float(np.abs(res_f).max()) if len(res_f) > 0 else 0.0
 
     eff_pre_ref_force = float(pre_refinement_force) if pre_refinement_force is not None else calc_res_force
     gate_residual_force = calc_res_force <= config.max_gs_residual_force_eV_A

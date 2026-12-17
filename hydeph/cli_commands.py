@@ -11,9 +11,24 @@ import numpy as np
 import ase.io
 
 from .config import ToolkitConfig
-from .provenance import write_stage_manifest, update_incremental_provenance
+from .provenance import write_stage_manifest, update_incremental_provenance, compute_atoms_hash
 
 logger = logging.getLogger("hydeph.cli")
+
+
+def _is_pw_out_converged(pw_out: str) -> bool:
+    """Returns True if a QE pw.out file reached JOB DONE without SCF/ionic non-convergence."""
+    if not os.path.isfile(pw_out):
+        return False
+    try:
+        with open(pw_out, "r", encoding="utf-8", errors="replace") as f:
+            txt = f.read()
+        if not txt.strip():
+            return False
+        low = txt.lower()
+        return ("job done." in low) and ("convergence not achieved" not in low)
+    except OSError:
+        return False
 
 
 def _resolve_workspace_and_config(target: str) -> Tuple[str, Optional[ToolkitConfig]]:
@@ -84,25 +99,26 @@ def cli_status(target: str) -> int:
                 status = "COMPLETED"
                 last_completed = max(last_completed, stage_idx)
                 outputs = mdata.get("outputs", {})
+                inputs_m = mdata.get("input_hashes", {})
                 if stage_idx == 1:
                     details = "Relaxed GS and ES geometries generated"
                 elif stage_idx == 2:
-                    zpl = outputs.get("zpl_energy_eV")
-                    dq = outputs.get("delta_q")
-                    details = f"ZPL={zpl:.3f} eV, dQ={dq:.3f} amu^(1/2) A" if zpl and dq else "CC curve mapped"
+                    zpl = outputs.get("zpl_energy_eV", inputs_m.get("zpl_energy_eV"))
+                    dq = outputs.get("delta_q", inputs_m.get("delta_q"))
+                    details = f"ZPL={zpl:.3f} eV, dQ={dq:.3f} amu^(1/2) A" if (zpl is not None and dq is not None) else "CC curve mapped"
                 elif stage_idx == 3:
                     n_frames = outputs.get("n_labeled_frames", len(outputs.get("frames", [])))
                     details = f"{n_frames} DFT frames labeled"
                 elif stage_idx == 4:
-                    f_rmse = outputs.get("force_rmse_ev_a")
-                    qc_ok = outputs.get("qc_gates_passed", True)
+                    f_rmse = outputs.get("force_rmse_ev_a", outputs.get("test_force_rmse_eV_A"))
+                    qc_ok = outputs.get("qc_gates_passed", outputs.get("qc_passed", outputs.get("all_passed", True)))
                     gate_str = "PASSED" if qc_ok else "FAILED"
-                    details = f"F_RMSE={f_rmse:.3f} eV/A, QC: {gate_str}" if f_rmse else f"QC: {gate_str}"
+                    details = f"F_RMSE={f_rmse:.3f} eV/A, QC: {gate_str}" if f_rmse is not None else f"QC: {gate_str}"
                 elif stage_idx == 5:
                     details = "Anharmonic potential validated on CC path"
                 elif stage_idx == 6:
-                    s_tot = outputs.get("total_S_discrete")
-                    details = f"Total S={s_tot:.3f}, Lineshapes evaluated" if s_tot else "Spectral density evaluated"
+                    s_tot = outputs.get("total_S_discrete", inputs_m.get("total_S_discrete"))
+                    details = f"Total S={s_tot:.3f}, Lineshapes evaluated" if s_tot is not None else "Spectral density evaluated"
             except Exception:
                 status = "COMPLETED"
                 last_completed = max(last_completed, stage_idx)
@@ -125,9 +141,17 @@ def cli_status(target: str) -> int:
     if os.path.isdir(dft_dir):
         subdirs = [d for d in os.listdir(dft_dir) if os.path.isdir(os.path.join(dft_dir, d)) and d.startswith("frame_")]
         if subdirs:
-            converged = sum(1 for d in subdirs if os.path.isfile(os.path.join(dft_dir, d, "pw.out")))
-            print(f"DFT Calculations Progress: {converged}/{len(subdirs)} frames converged in {dft_dir}")
+            converged = sum(1 for d in subdirs if _is_pw_out_converged(os.path.join(dft_dir, d, "pw.out")))
+            print(f"DFT Calculations Progress (GS): {converged}/{len(subdirs)} frames converged in {dft_dir}")
             if converged < len(subdirs):
+                has_pending_dft = True
+    dft_es_dir = os.path.join(ws, "dft_calculations_es")
+    if os.path.isdir(dft_es_dir):
+        subdirs_es = [d for d in os.listdir(dft_es_dir) if os.path.isdir(os.path.join(dft_es_dir, d)) and d.startswith("frame_")]
+        if subdirs_es:
+            conv_es = sum(1 for d in subdirs_es if _is_pw_out_converged(os.path.join(dft_es_dir, d, "pw.out")))
+            print(f"DFT Calculations Progress (ES): {conv_es}/{len(subdirs_es)} frames converged in {dft_es_dir}")
+            if conv_es < len(subdirs_es):
                 has_pending_dft = True
 
     # Print QC status summary if available
@@ -136,10 +160,14 @@ def cli_status(target: str) -> int:
         try:
             with open(qc_file, "r", encoding="utf-8") as f:
                 qc_data = json.load(f)
-            gate_stat = "PASSED" if qc_data.get("all_passed", False) else "FAILED"
+            passed_flag = qc_data.get("qc_passed", qc_data.get("all_passed", False))
+            gate_stat = "PASSED" if passed_flag else "FAILED"
             f_rmse = qc_data.get("test_force_rmse_eV_A")
             e_rmse = qc_data.get("test_energy_rmse_meV_atom")
-            print(f"Ground-State Delta-NEP QC Gate: {gate_stat} (Energy RMSE: {e_rmse:.2f} meV/at, Force RMSE: {f_rmse:.4f} eV/A)")
+            if e_rmse is not None and f_rmse is not None:
+                print(f"Ground-State Delta-NEP QC Gate: {gate_stat} (Energy RMSE: {e_rmse:.2f} meV/at, Force RMSE: {f_rmse:.4f} eV/A)")
+            else:
+                print(f"Ground-State Delta-NEP QC Gate: {gate_stat}")
         except Exception:
             pass
 
@@ -164,6 +192,47 @@ def cli_status(target: str) -> int:
     return 0
 
 
+def _print_qc_section(title: str, overall_label: str, qc_data: dict) -> bool:
+    """Formats either legacy dict-gate or modern bool-gate QC reports and returns overall pass flag."""
+    print("=" * 80)
+    print(f"                  {title}")
+    print("=" * 80)
+
+    gates = qc_data.get("gates", {})
+    thresholds = qc_data.get("thresholds", {})
+    all_passed = bool(qc_data.get("qc_passed", qc_data.get("all_passed", False)))
+
+    # Metric lookup for boolean-valued gates emitted by evaluate_delta_nep_quality_control
+    _metric_key_map = {
+        "test_force_rmse": ("test_force_rmse_eV_A", "max_test_force_rmse_eV_A"),
+        "gs_residual_force": ("gs_residual_force_max_eV_A", "max_gs_residual_force_eV_A"),
+        "refinement_displacement": ("refinement_displacement_A", "max_refinement_displacement_A"),
+        "fc_path_error": ("fc_path_energy_max_err_meV", "max_fc_path_error_meV"),
+        "delta_erel_error": ("delta_erel_error_pct", "max_erel_error_pct"),
+        "small_disp_force_rmse": ("small_disp_force_rmse_eV_A", "max_small_disp_force_rmse_eV_A"),
+    }
+
+    print(f"{'Metric':<35} {'Value':<18} {'Threshold':<15} {'Status'}")
+    print("-" * 80)
+    for g_name, g_info in gates.items():
+        if isinstance(g_info, dict):
+            val = g_info.get("value")
+            thresh = g_info.get("threshold")
+            passed = bool(g_info.get("passed", False))
+        else:
+            val_k, thr_k = _metric_key_map.get(g_name, (g_name, f"max_{g_name}"))
+            val = qc_data.get(val_k)
+            thresh = thresholds.get(thr_k)
+            passed = bool(g_info)
+        stat = "PASS" if passed else "FAIL"
+        val_str = f"{val:.4f}" if isinstance(val, (int, float)) else str(val)
+        thresh_str = f"{thresh:.4f}" if isinstance(thresh, (int, float)) else str(thresh)
+        print(f"{g_name:<35} {val_str:<18} {thresh_str:<15} {stat}")
+    print("-" * 80)
+    print(f"Overall {overall_label} Gate: {'PASSED' if all_passed else 'FAILED'}")
+    return all_passed
+
+
 def cli_qc(target: str) -> int:
     """Reads and prints the comprehensive Ground-State and Excited-State QC reports."""
     try:
@@ -173,64 +242,38 @@ def cli_qc(target: str) -> int:
         return 1
 
     qc_gs_file = os.path.join(ws, "delta_nep_qc_report.json")
-    qc_es_file = os.path.join(ws, "delta_nep_es_qc_report.json")
+    qc_es_candidates = [
+        os.path.join(ws, "delta_nep_qc_report_excited_state.json"),
+        os.path.join(ws, "delta_nep_es_qc_report.json"),
+    ]
+    qc_es_file = next((p for p in qc_es_candidates if os.path.isfile(p)), None)
 
-    if not os.path.isfile(qc_gs_file) and not os.path.isfile(qc_es_file):
+    if not os.path.isfile(qc_gs_file) and qc_es_file is None:
         print(f"[!] No QC reports found in workspace: {ws}")
         print("    Run Stage 4 (Delta-NEP Training) to generate QC reports.")
         return 1
 
     all_ok = True
+    es_data_fallback = None
 
     if os.path.isfile(qc_gs_file):
-        print("=" * 80)
-        print("                  Ground-State Delta-NEP Quality Control (QC)")
-        print("=" * 80)
         with open(qc_gs_file, "r", encoding="utf-8") as f:
-            gs_qc = json.load(f)
-
-        gates = gs_qc.get("gates", {})
-        all_passed = gs_qc.get("all_passed", False)
-        if not all_passed:
+            raw_gs = json.load(f)
+        gs_qc = raw_gs.get("ground_state") if isinstance(raw_gs.get("ground_state"), dict) and "gates" in raw_gs["ground_state"] else raw_gs
+        if isinstance(raw_gs.get("excited_state"), dict):
+            es_data_fallback = raw_gs["excited_state"]
+        if not _print_qc_section("Ground-State Delta-NEP Quality Control (QC)", "Ground-State", gs_qc):
             all_ok = False
 
-        print(f"{'Metric':<35} {'Value':<18} {'Threshold':<15} {'Status'}")
-        print("-" * 80)
-        for g_name, g_info in gates.items():
-            val = g_info.get("value")
-            thresh = g_info.get("threshold")
-            passed = g_info.get("passed", False)
-            stat = "PASS" if passed else "FAIL"
-            val_str = f"{val:.4f}" if isinstance(val, (int, float)) else str(val)
-            thresh_str = f"{thresh:.4f}" if isinstance(thresh, (int, float)) else str(thresh)
-            print(f"{g_name:<35} {val_str:<18} {thresh_str:<15} {stat}")
-        print("-" * 80)
-        print(f"Overall Ground-State Gate: {'PASSED' if all_passed else 'FAILED'}")
-
-    if os.path.isfile(qc_es_file):
-        print("\n" + "=" * 80)
-        print("                  Excited-State Delta-NEP Quality Control (QC)")
-        print("=" * 80)
-        with open(qc_es_file, "r", encoding="utf-8") as f:
-            es_qc = json.load(f)
-
-        gates = es_qc.get("gates", {})
-        all_passed = es_qc.get("all_passed", False)
-        if not all_passed:
+    if qc_es_file is not None or es_data_fallback is not None:
+        print()
+        if qc_es_file is not None:
+            with open(qc_es_file, "r", encoding="utf-8") as f:
+                es_qc = json.load(f)
+        else:
+            es_qc = es_data_fallback
+        if not _print_qc_section("Excited-State Delta-NEP Quality Control (QC)", "Excited-State", es_qc):
             all_ok = False
-
-        print(f"{'Metric':<35} {'Value':<18} {'Threshold':<15} {'Status'}")
-        print("-" * 80)
-        for g_name, g_info in gates.items():
-            val = g_info.get("value")
-            thresh = g_info.get("threshold")
-            passed = g_info.get("passed", False)
-            stat = "PASS" if passed else "FAIL"
-            val_str = f"{val:.4f}" if isinstance(val, (int, float)) else str(val)
-            thresh_str = f"{thresh:.4f}" if isinstance(thresh, (int, float)) else str(thresh)
-            print(f"{g_name:<35} {val_str:<18} {thresh_str:<15} {stat}")
-        print("-" * 80)
-        print(f"Overall Excited-State Gate: {'PASSED' if all_passed else 'FAILED'}")
 
     print("=" * 80)
     return 0 if all_ok else 1
@@ -250,7 +293,10 @@ def cli_lineshape(config_path: str, args: Any) -> int:
     if getattr(args, "embedding", None) is not None:
         cfg.phonon_embedding_method = str(args.embedding)
     if getattr(args, "temperatures", None) is not None:
-        cfg.temperatures = [float(t.strip()) for t in args.temperatures.split(",")]
+        temps = [float(t.strip()) for t in str(args.temperatures).split(",") if t.strip()]
+        if not temps or any(t <= 0.0 for t in temps):
+            raise ValueError(f"Invalid --temperatures value: {args.temperatures!r}. Must be positive Kelvin values.")
+        cfg.temperatures = temps
 
     ws = os.path.abspath(cfg.workspace_dir)
     relaxed_gs_path = os.path.join(ws, "relaxed_gs.xyz")
@@ -298,18 +344,30 @@ def cli_lineshape(config_path: str, args: Any) -> int:
     logger.info("[-] Computing spectral density and lineshapes (Stage 6)...")
     res = engine.calculate_spectral_density_and_lineshapes(at_gs, at_es)
 
-    # Committee uncertainty if present
+    # Committee uncertainty if present (check both delta_nep_committee/ and workspace member files)
     pot_dir = os.path.join(ws, "delta_nep_committee")
+    committee_files: list[str] = []
     if os.path.isdir(pot_dir):
-        committee_files = [os.path.join(pot_dir, f) for f in os.listdir(pot_dir) if f.endswith(".txt")]
-        if len(committee_files) >= 2:
-            try:
-                engine.evaluate_committee_lineshape_uncertainty(at_gs, at_es, committee_files)
-            except Exception as e:
-                logger.warning(f"[!] Warning: Committee uncertainty calculation failed: {e}")
+        committee_files = sorted(os.path.join(pot_dir, f) for f in os.listdir(pot_dir) if f.endswith(".txt"))
+    elif os.path.isdir(ws):
+        committee_files = sorted(
+            os.path.join(ws, f)
+            for f in os.listdir(ws)
+            if f.startswith("nep_delta_gs_") and f.endswith(".txt") and f != "nep_delta_gs.txt"
+        )
+    if len(committee_files) >= 2 and hasattr(engine, "evaluate_committee_lineshape_uncertainty"):
+        try:
+            engine.evaluate_committee_lineshape_uncertainty(at_gs, at_es, committee_files)
+        except Exception as e:
+            logger.warning(f"[!] Warning: Committee uncertainty calculation failed: {e}")
 
     res_meta = {k: v for k, v in res.items() if not isinstance(v, np.ndarray)}
-    write_stage_manifest(ws, 6, cfg.to_dict(), res_meta, output_files=["optical_lineshapes.csv", "spectral_density.csv"])
+    s6_inputs = {
+        "at_gs": compute_atoms_hash(at_gs),
+        "at_es": compute_atoms_hash(at_es),
+        **res_meta,
+    }
+    write_stage_manifest(ws, 6, cfg.to_dict(), s6_inputs, output_files=["optical_lineshapes.csv", "spectral_density.csv"])
     update_incremental_provenance(ws, 6, res, cfg)
     logger.info(f"[+] Lineshape spectroscopy completed successfully -> {ws}")
     return 0
@@ -355,22 +413,28 @@ def cli_converge(config_path: str, args: Any) -> int:
     results = []
     print(f"[-] Running convergence scan across {len(supercell_list)} supercells and {len(smearings)} smearing values...")
 
-    for sc in supercell_list:
-        cfg.phonon_supercell_repeat = sc
-        for sm in smearings:
-            cfg.phonon_smearing_meV = sm
-            try:
-                res = engine.calculate_spectral_density_and_lineshapes(at_gs, at_es)
-                s_tot = res.get("total_S_discrete", 0.0)
-                s_integ = res.get("total_S_integrated", 0.0)
-                results.append({
-                    "supercell": f"{sc[0]}x{sc[1]}x{sc[2]}",
-                    "smearing_meV": sm,
-                    "total_S_discrete": s_tot,
-                    "total_S_integrated": s_integ,
-                })
-            except Exception as e:
-                logger.warning(f"[!] Scan failed for {sc} with smearing {sm}: {e}")
+    orig_rep = cfg.phonon_supercell_repeat
+    orig_smear = cfg.phonon_smearing_meV
+    try:
+        for sc in supercell_list:
+            cfg.phonon_supercell_repeat = sc
+            for sm in smearings:
+                cfg.phonon_smearing_meV = sm
+                try:
+                    res = engine.calculate_spectral_density_and_lineshapes(at_gs, at_es)
+                    s_tot = res.get("total_S_discrete", 0.0)
+                    s_integ = res.get("total_S_integrated", 0.0)
+                    results.append({
+                        "supercell": f"{sc[0]}x{sc[1]}x{sc[2]}",
+                        "smearing_meV": sm,
+                        "total_S_discrete": s_tot,
+                        "total_S_integrated": s_integ,
+                    })
+                except Exception as e:
+                    logger.warning(f"[!] Scan failed for {sc} with smearing {sm}: {e}")
+    finally:
+        cfg.phonon_supercell_repeat = orig_rep
+        cfg.phonon_smearing_meV = orig_smear
 
     csv_path = os.path.join(ws, "convergence_summary.csv")
     import csv

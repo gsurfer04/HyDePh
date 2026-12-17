@@ -46,8 +46,8 @@ def validate_workflow(
     ValueError, FileNotFoundError
         If configuration or physical constraints are violated.
     """
-    # 1. Base range and type validation
-    config.validate()
+    # 1. Base range and type validation (dry-run does not mutate/create workspace)
+    config.validate(create_workspace=False)
 
     warnings_list: List[str] = []
 
@@ -192,6 +192,10 @@ def validate_workflow(
     if config.ecutrho < 4.0 * config.ecutwfc:
         warnings_list.append(
             f"ecutrho ({config.ecutrho} Ry) is less than 4 * ecutwfc ({4.0 * config.ecutwfc} Ry)."
+        )
+    elif any(upf_info.get(s, {}).get("is_norm_conserving") is False for s in unique_symbols) and config.ecutrho < 8.0 * config.ecutwfc:
+        warnings_list.append(
+            f"USPP/PAW pseudopotentials detected, but ecutrho ({config.ecutrho} Ry) is below recommended 8 * ecutwfc ({8.0 * config.ecutwfc} Ry)."
         )
 
     # 6. Foundation potential check
@@ -434,15 +438,22 @@ def validate_dominant_modes_dft(
                 hw_dft = hw_hyb * ratio
                 sk_dft = sk_hyb * ratio
                 diff_pct = float(abs(hw_dft - hw_hyb) / max(hw_hyb, 1e-4) * 100.0)
+                mode_stable = True
             else:
-                hw_dft = hw_hyb
+                mode_stable = (abs(k_dft) <= 1e-8 and abs(k_hyb) <= 1e-8)
+                hw_dft = -abs(hw_hyb) if k_dft < 0 else hw_hyb
                 sk_dft = sk_hyb
-                diff_pct = 0.0
+                diff_pct = 0.0 if mode_stable else 100.0
+                if not mode_stable:
+                    logger.warning(
+                        f"  [!] Mode {idx} curvature is non-positive/unstable (k_hyb={k_hyb:.4e}, k_dft={k_dft:.4e} eV/A^2)."
+                    )
         else:
             k_dft = k_hyb
             hw_dft = hw_hyb
             sk_dft = sk_hyb
             diff_pct = 0.0
+            mode_stable = bool(k_hyb >= 0.0)
 
         max_diff_pct = max(max_diff_pct, diff_pct)
         mode_entry = {
@@ -455,6 +466,7 @@ def validate_dominant_modes_dft(
             "curvature_hybrid_eV_A2": k_hyb,
             "curvature_dft_eV_A2": k_dft,
             "delta_disp_A": delta,
+            "stable": mode_stable,
         }
         mode_results.append(mode_entry)
 
@@ -470,6 +482,7 @@ def validate_dominant_modes_dft(
         "n_modes_validated": len(mode_results),
         "delta_displacement_A": delta,
         "max_freq_diff_pct": max_diff_pct,
+        "all_modes_stable": all(m.get("stable", True) for m in mode_results),
         "dft_evaluator_used": dft_evaluator is not None,
         "modes": mode_results,
     }

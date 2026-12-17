@@ -6,17 +6,240 @@ import copy
 import hashlib
 import logging
 import math
+import multiprocessing as mp
 import os
 import tempfile
 import threading
-from concurrent.futures import ThreadPoolExecutor
-from typing import Any, List, Optional, Sequence, Tuple
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import ase.io
 import numpy as np
 from ase import Atoms
 
 logger = logging.getLogger(__name__)
+
+_BULK_PROBE_CACHE: Dict[str, Tuple[float, float]] = {}
+_BULK_PROBE_LOCK = threading.Lock()
+_CPUNEP_LOCK = threading.Lock()
+_CORE_HESSIAN_WORKER_STATE: Dict[str, Any] = {}
+
+
+def _is_real_cpunep_obj(calc_obj: Any) -> bool:
+    """Returns True only for an actual calorine.calculators.CPUNEP instance (never test mocks)."""
+    return (
+        calc_obj is not None
+        and type(calc_obj).__name__ == "CPUNEP"
+        and str(getattr(type(calc_obj), "__module__", "")).startswith("calorine")
+    )
+
+
+def _contains_real_cpunep(calc_obj: Any) -> bool:
+    """Returns True if `calc_obj` or any wrapped sub-calculator is a real calorine CPUNEP instance."""
+    if _is_real_cpunep_obj(calc_obj):
+        return True
+    if type(calc_obj).__name__ == "HybridDefectCalculator":
+        base = getattr(calc_obj, "calc_base", None)
+        deltas = list(getattr(calc_obj, "calc_deltas", []) or [])
+        if _is_real_cpunep_obj(base) or any(_is_real_cpunep_obj(d) for d in deltas):
+            return True
+    return False
+
+
+def _extract_file_backed_calc_spec(calc_obj: Any) -> Optional[Tuple[Any, ...]]:
+    """Extracts a spawn-safe file-backed specification for CPUNEP/HybridDefectCalculator, or None."""
+    if _is_real_cpunep_obj(calc_obj):
+        model_fn = getattr(calc_obj, "model_filename", None)
+        if model_fn is None and isinstance(getattr(calc_obj, "parameters", None), dict):
+            model_fn = calc_obj.parameters.get("model_filename")
+        if isinstance(model_fn, str) and os.path.isfile(model_fn):
+            return ("cpunep", os.path.abspath(model_fn))
+        return None
+
+    if type(calc_obj).__name__ == "HybridDefectCalculator":
+        base = getattr(calc_obj, "calc_base", None)
+        deltas = list(getattr(calc_obj, "calc_deltas", []) or [])
+        if not deltas or not all(_is_real_cpunep_obj(d) for d in deltas):
+            return None
+        d_paths = [str(p) for p in (getattr(calc_obj, "delta_pot_paths", []) or [])]
+        if len(d_paths) != len(deltas) or not all(os.path.isfile(p) for p in d_paths):
+            return None
+        f_path = getattr(calc_obj, "foundation_pot_path", None)
+        if base is not None:
+            if not _is_real_cpunep_obj(base) or not (isinstance(f_path, str) and os.path.isfile(f_path)):
+                return None
+            f_path = os.path.abspath(f_path)
+        else:
+            f_path = None
+        return (
+            "hybrid",
+            f_path,
+            tuple(os.path.abspath(p) for p in d_paths),
+            float(getattr(calc_obj, "energy_offset_per_atom", 0.0)),
+        )
+    return None
+
+
+def _build_calc_from_spec(calc_spec: Tuple[Any, ...]) -> Any:
+    """Reconstructs a CPUNEP or HybridDefectCalculator inside a spawned worker process."""
+    kind = calc_spec[0]
+    if kind == "cpunep":
+        from calorine.calculators import CPUNEP
+
+        return CPUNEP(model_filename=calc_spec[1])
+    if kind == "hybrid":
+        from .calculator import HybridDefectCalculator
+
+        _, f_path, d_paths, offset = calc_spec
+        return HybridDefectCalculator(
+            foundation_pot_path=f_path,
+            delta_pot_paths=list(d_paths),
+            energy_offset_per_atom=float(offset),
+        )
+    raise ValueError(f"Unsupported calculator spec kind: {kind}")
+
+
+def _init_core_hessian_worker(
+    symbols: List[str],
+    positions: np.ndarray,
+    cell: np.ndarray,
+    pbc: np.ndarray,
+    masses: np.ndarray,
+    calc_spec: Tuple[Any, ...],
+) -> None:
+    """Initializes a persistent Atoms buffer + calculator once per spawned Hessian worker."""
+    _CORE_HESSIAN_WORKER_STATE.clear()
+    at_buf = Atoms(symbols=symbols, positions=positions, cell=cell, pbc=pbc, masses=masses)
+    calc = _build_calc_from_spec(calc_spec)
+    at_buf.calc = calc
+    at_buf.get_forces()
+    _CORE_HESSIAN_WORKER_STATE["atoms"] = at_buf
+    _CORE_HESSIAN_WORKER_STATE["orig_pos"] = np.asarray(positions, dtype=float).copy()
+
+
+def _eval_core_hessian_task(item: Tuple[int, int, int, float]) -> Tuple[int, int, np.ndarray]:
+    """Evaluates central difference forces using the persistent worker Atoms buffer (no NEPY rebuild)."""
+    loc, atom_idx, ax, delta = item
+    at_buf = _CORE_HESSIAN_WORKER_STATE["atoms"]
+    orig_pos = _CORE_HESSIAN_WORKER_STATE["orig_pos"]
+    orig_val = float(orig_pos[atom_idx, ax])
+    try:
+        at_buf.positions[atom_idx, ax] = orig_val + float(delta)
+        f_plus = np.asarray(at_buf.get_forces(), dtype=float).copy()
+        at_buf.positions[atom_idx, ax] = orig_val - float(delta)
+        f_minus = np.asarray(at_buf.get_forces(), dtype=float).copy()
+    finally:
+        at_buf.positions[atom_idx, ax] = orig_val
+    col = (f_minus - f_plus) / (2.0 * float(delta))
+    return loc, ax, col
+
+
+def _clone_calc_for_worker(calc_obj: Any) -> Tuple[Any, bool]:
+    """Builds an isolated per-thread calculator clone (serialized around non-thread-safe CPUNEP init)."""
+    with _CPUNEP_LOCK:
+        if type(calc_obj).__name__ == "HybridDefectCalculator":
+            try:
+                f_path = getattr(calc_obj, "foundation_pot_path", None)
+                d_paths = list(getattr(calc_obj, "delta_pot_paths", []) or [])
+                if (f_path is None or os.path.isfile(str(f_path))) and d_paths and all(os.path.isfile(p) for p in d_paths):
+                    cloned = type(calc_obj)(
+                        foundation_pot_path=f_path,
+                        delta_pot_paths=d_paths,
+                        energy_offset_per_atom=float(getattr(calc_obj, "energy_offset_per_atom", 0.0)),
+                    )
+                    return cloned, False
+            except Exception:
+                pass
+
+        if type(calc_obj).__name__ == "CPUNEP":
+            model_fn = getattr(calc_obj, "model_filename", None)
+            if model_fn is None and isinstance(getattr(calc_obj, "parameters", None), dict):
+                model_fn = calc_obj.parameters.get("model_filename")
+            if model_fn:
+                try:
+                    return type(calc_obj)(model_filename=model_fn), False
+                except Exception:
+                    pass
+
+        try:
+            return copy.deepcopy(calc_obj), False
+        except Exception:
+            return calc_obj, True
+
+
+def _bulk_phonon_cache_key(
+    pristine_uc: Atoms,
+    calc_bulk: Any,
+    bulk_rep: Tuple[int, int, int],
+    delta: float,
+) -> str:
+    """Computes a collision-safe SHA256 digest over structure, repeat, delta, and calculator response."""
+    h = hashlib.sha256()
+    h.update(f"rep={bulk_rep};delta={float(delta):.8f}".encode("utf-8"))
+    h.update(",".join(pristine_uc.get_chemical_symbols()).encode("utf-8"))
+    h.update((np.round(pristine_uc.positions, 6) + 0.0).tobytes())
+    h.update((np.round(pristine_uc.cell.array, 6) + 0.0).tobytes())
+    for attr in ("foundation_pot_path", "model_filename"):
+        val = getattr(calc_bulk, attr, None)
+        if val:
+            h.update(str(val).encode("utf-8"))
+    d_paths = getattr(calc_bulk, "delta_pot_paths", None)
+    if d_paths:
+        h.update("|".join(str(p) for p in d_paths).encode("utf-8"))
+    try:
+        at_probe = pristine_uc.copy()
+        if len(at_probe) > 0:
+            at_probe.positions[0, 0] += float(delta)
+        at_probe.calc = calc_bulk
+        h.update(np.float64(at_probe.get_potential_energy()).tobytes())
+        h.update(np.asarray(at_probe.get_forces(), dtype=np.float64).tobytes())
+    except Exception:
+        h.update(str(type(calc_bulk)).encode("utf-8"))
+    return h.hexdigest()[:16]
+
+
+def _probe_bulk_phonons_minmax(
+    pristine_uc: Atoms,
+    calc_bulk: Any,
+    bulk_rep: Tuple[int, int, int],
+    delta: float = 0.01,
+) -> Tuple[float, float]:
+    """Evaluates and caches (hw_min_meV, hw_max_meV) for a pristine bulk phonon probe."""
+    key = _bulk_phonon_cache_key(pristine_uc, calc_bulk, bulk_rep, delta)
+    with _BULK_PROBE_LOCK:
+        cached = _BULK_PROBE_CACHE.get(key)
+    if cached is not None:
+        return cached
+
+    from ase.phonons import Phonons
+
+    kpts = np.array(
+        [
+            [0.0, 0.0, 0.0],
+            [0.5, 0.0, 0.0],
+            [0.0, 0.5, 0.0],
+            [0.0, 0.0, 0.5],
+            [0.5, 0.5, 0.5],
+        ],
+        dtype=float,
+    )
+    with tempfile.TemporaryDirectory(prefix="hydeph_probe_") as tmpdir:
+        ph = Phonons(
+            pristine_uc,
+            calc_bulk,
+            supercell=bulk_rep,
+            delta=float(delta),
+            name=os.path.join(tmpdir, "ph"),
+        )
+        ph.run()
+        ph.read(acoustic=True)
+        energies_eV = np.asarray(ph.band_structure(kpts), dtype=float)
+        real_meV = np.real(energies_eV) * 1000.0
+        result = (float(np.min(real_meV)), float(np.max(real_meV)))
+
+    with _BULK_PROBE_LOCK:
+        _BULK_PROBE_CACHE[key] = result
+    return result
 
 
 def _unwrap_bulk_calculator(calc: Any) -> Any:
@@ -54,8 +277,6 @@ def is_bulk_phonon_stable(
     imag_tol_meV: float = -1.0,
 ) -> bool:
     """Check whether calc_bulk has no significant imaginary modes on the pristine lattice."""
-    from ase.phonons import Phonons
-
     lengths = np.asarray(pristine_uc.cell.lengths(), dtype=float)
     vac = _detect_vacuum_axes(pristine_uc)
     bulk_rep = tuple(
@@ -68,29 +289,7 @@ def is_bulk_phonon_stable(
         lst[idx] -= 1
         bulk_rep = tuple(lst)
 
-    with tempfile.TemporaryDirectory(prefix="hydeph_stab_") as tmpdir:
-        ph = Phonons(
-            pristine_uc,
-            calc_bulk,
-            supercell=bulk_rep,
-            delta=float(delta),
-            name=os.path.join(tmpdir, "ph"),
-        )
-        ph.run()
-        ph.read(acoustic=True)
-        kpts = np.array(
-            [
-                [0.0, 0.0, 0.0],
-                [0.5, 0.0, 0.0],
-                [0.0, 0.5, 0.0],
-                [0.0, 0.0, 0.5],
-                [0.5, 0.5, 0.5],
-            ],
-            dtype=float,
-        )
-        energies_eV = np.asarray(ph.band_structure(kpts), dtype=float)
-        # ASE returns negative real values for imaginary modes in band_structure()
-        hw_min_meV = float(np.min(np.real(energies_eV)) * 1000.0)
+    hw_min_meV, _ = _probe_bulk_phonons_minmax(pristine_uc, calc_bulk, bulk_rep, delta=delta)
     return hw_min_meV >= float(imag_tol_meV)
 
 
@@ -100,12 +299,10 @@ def estimate_host_phonon_bandwidth(
     delta: float = 0.01,
 ) -> float:
     """Estimate maximum host optical phonon energy (meV) using ASE Phonons on the pristine unit cell."""
-    from ase.phonons import Phonons
-
     lengths = np.asarray(pristine_uc.cell.lengths(), dtype=float)
     vac = _detect_vacuum_axes(pristine_uc)
     bulk_rep = tuple(
-        1 if vac[i] else max(1, min(3, int(math.ceil(8.0 / max(1e-6, float(lengths[i]))))))
+        1 if vac[i] else max(2 if not vac[i] else 1, min(3, int(math.ceil(9.0 / max(1e-6, float(lengths[i]))))))
         for i in range(3)
     )
     # Keep quick bandwidth probe tiny (<= 64 atoms)
@@ -115,28 +312,7 @@ def estimate_host_phonon_bandwidth(
         lst[idx] -= 1
         bulk_rep = tuple(lst)
 
-    with tempfile.TemporaryDirectory(prefix="hydeph_bw_") as tmpdir:
-        ph = Phonons(
-            pristine_uc,
-            calc_bulk,
-            supercell=bulk_rep,
-            delta=float(delta),
-            name=os.path.join(tmpdir, "ph"),
-        )
-        ph.run()
-        ph.read(acoustic=True)
-        kpts = np.array(
-            [
-                [0.0, 0.0, 0.0],
-                [0.5, 0.0, 0.0],
-                [0.0, 0.5, 0.0],
-                [0.0, 0.0, 0.5],
-                [0.5, 0.5, 0.5],
-            ],
-            dtype=float,
-        )
-        energies_eV = np.asarray(ph.band_structure(kpts), dtype=float)
-        hw_max_meV = float(np.max(np.real(energies_eV)) * 1000.0)
+    _, hw_max_meV = _probe_bulk_phonons_minmax(pristine_uc, calc_bulk, bulk_rep, delta=delta)
     return hw_max_meV
 
 
@@ -289,7 +465,8 @@ def tile_bulk_hessian(
 
     if cache_dir is not None:
         os.makedirs(cache_dir, exist_ok=True)
-        ph_name = os.path.join(cache_dir, f"bulk_ph_{bulk_rep[0]}x{bulk_rep[1]}x{bulk_rep[2]}")
+        bulk_key = _bulk_phonon_cache_key(pristine_uc, calc_bulk, bulk_rep, delta)
+        ph_name = os.path.join(cache_dir, f"bulk_ph_{bulk_rep[0]}x{bulk_rep[1]}x{bulk_rep[2]}_{bulk_key}")
         fc, R_vecs = _run_ph(ph_name)
     else:
         with tempfile.TemporaryDirectory(prefix="hydeph_ph_") as tmpdir:
@@ -350,41 +527,85 @@ def compute_core_hessian_columns(
         for ax in range(3)
     ]
 
+    # Prefer isolated spawned worker processes for file-backed calorine CPUNEP / HybridDefectCalculator:
+    # calorine._nepy holds the GIL during evaluation and is unsafe during concurrent _setup_nepy calls in threads.
+    calc_spec = _extract_file_backed_calc_spec(calc_gs)
+    if int(n_workers) > 1 and calc_spec is not None and len(tasks) >= 16:
+        eff_procs = min(int(n_workers), len(tasks))
+        try:
+            mp_ctx = mp.get_context("spawn")
+            init_args = (
+                at_large.get_chemical_symbols(),
+                np.asarray(at_large.positions, dtype=float).copy(),
+                np.asarray(at_large.cell.array, dtype=float).copy(),
+                np.asarray(at_large.pbc, dtype=bool).copy(),
+                np.asarray(at_large.get_masses(), dtype=float).copy(),
+                calc_spec,
+            )
+            proc_tasks = [(loc, atom_idx, ax, float(delta)) for loc, atom_idx, ax in tasks]
+            chunk = max(1, len(proc_tasks) // (eff_procs * 4))
+            with ProcessPoolExecutor(
+                max_workers=eff_procs,
+                mp_context=mp_ctx,
+                initializer=_init_core_hessian_worker,
+                initargs=init_args,
+            ) as pex:
+                for loc, ax, col in pex.map(_eval_core_hessian_task, proc_tasks, chunksize=chunk):
+                    H_core_cols[loc, ax] = col
+            return H_core_cols
+        except Exception as exc:
+            logger.warning(f"    [!] Spawned Hessian pool unavailable ({exc}); falling back to in-process evaluation.")
+
     _local = threading.local()
     _serial_lock = threading.Lock()
-    use_threads = int(n_workers) > 1 and len(tasks) > 1
+    # Real calorine CPUNEP instances are serialized safely in-process to avoid _setup_nepy thread races.
+    has_cpunep = _contains_real_cpunep(calc_gs)
+    use_threads = (not has_cpunep) and int(n_workers) > 1 and len(tasks) > 1
 
-    def _get_worker_calc():
+    def _get_worker_buf():
         if not use_threads:
-            return calc_gs
-        if not hasattr(_local, "calc") or _local.calc is None:
-            try:
-                _local.calc = copy.deepcopy(calc_gs)
-            except Exception:
-                _local.calc = calc_gs
+            if not hasattr(_local, "at_buf") or _local.at_buf is None:
+                at_buf = at_large.copy()
+                at_buf.calc = calc_gs
+                _local.at_buf = at_buf
+                _local.shared = False
+            return _local.at_buf, False
+        if not hasattr(_local, "at_buf") or _local.at_buf is None:
+            wcalc, is_shared = _clone_calc_for_worker(calc_gs)
+            if is_shared:
+                at_buf = at_large.copy()
+                at_buf.calc = calc_gs
+                _local.at_buf = at_buf
                 _local.shared = True
             else:
+                at_buf = at_large.copy()
+                at_buf.calc = wcalc
+                with _CPUNEP_LOCK:
+                    at_buf.get_forces()
+                _local.at_buf = at_buf
                 _local.shared = False
-        return _local.calc
+        return _local.at_buf, _local.shared
 
     def _eval_pair(item: Tuple[int, int, int]) -> Tuple[int, int, np.ndarray]:
         loc, atom_idx, ax = item
-        wcalc = _get_worker_calc()
-        at_p = at_large.copy()
-        at_p.positions[atom_idx, ax] += float(delta)
-        at_p.calc = wcalc
+        at_buf, is_shared = _get_worker_buf()
+        orig_val = float(at_buf.positions[atom_idx, ax])
 
-        at_m = at_large.copy()
-        at_m.positions[atom_idx, ax] -= float(delta)
-        at_m.calc = wcalc
+        def _compute_both() -> Tuple[np.ndarray, np.ndarray]:
+            try:
+                at_buf.positions[atom_idx, ax] = orig_val + float(delta)
+                fp = np.asarray(at_buf.get_forces(), dtype=float).copy()
+                at_buf.positions[atom_idx, ax] = orig_val - float(delta)
+                fm = np.asarray(at_buf.get_forces(), dtype=float).copy()
+            finally:
+                at_buf.positions[atom_idx, ax] = orig_val
+            return fp, fm
 
-        if getattr(_local, "shared", False):
+        if is_shared:
             with _serial_lock:
-                f_plus = np.asarray(at_p.get_forces(), dtype=float)
-                f_minus = np.asarray(at_m.get_forces(), dtype=float)
+                f_plus, f_minus = _compute_both()
         else:
-            f_plus = np.asarray(at_p.get_forces(), dtype=float)
-            f_minus = np.asarray(at_m.get_forces(), dtype=float)
+            f_plus, f_minus = _compute_both()
 
         col = (f_minus - f_plus) / (2.0 * float(delta))
         return loc, ax, col

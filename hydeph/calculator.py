@@ -66,7 +66,7 @@ def load_foundation_calculator(
 class HybridDefectCalculator(Calculator):
     """Hybrid defect potential evaluator combining a foundation model and a defect Delta-NEP."""
 
-    implemented_properties = ['energy', 'forces']
+    implemented_properties = ['energy', 'free_energy', 'forces']
 
     def __init__(
         self,
@@ -82,7 +82,7 @@ class HybridDefectCalculator(Calculator):
         self.calc_base = load_foundation_calculator(
             potential_path=foundation_pot_path,
             existing_calc=calc_base,
-            allow_missing=bool(calc_delta is not None),
+            allow_missing=(foundation_pot_path is None),
         )
 
         raw_paths: List[str] = []
@@ -97,8 +97,14 @@ class HybridDefectCalculator(Calculator):
         self.calc_deltas: List[Calculator] = []
 
         if calc_delta is not None:
-            self.calc_delta = calc_delta
-            self.calc_deltas = [calc_delta]
+            if isinstance(calc_delta, (list, tuple)):
+                if not calc_delta:
+                    raise ValueError("`calc_delta` list cannot be empty.")
+                self.calc_deltas = list(calc_delta)
+                self.calc_delta = self.calc_deltas[0]
+            else:
+                self.calc_delta = calc_delta
+                self.calc_deltas = [calc_delta]
         elif raw_paths:
             for p in raw_paths:
                 if not os.path.isfile(p):
@@ -135,46 +141,87 @@ class HybridDefectCalculator(Calculator):
         """Returns True if this calculator uses a committee ensemble."""
         return len(self.calc_deltas) > 1
 
+    @staticmethod
+    def _eval_subcalc(sub_calc: Calculator, atoms: Atoms, req_props: List[str]) -> None:
+        """Evaluates `sub_calc` using its own state check (prevents stale shared-calc cache bugs)."""
+        try:
+            sub_changes = sub_calc.check_state(atoms)
+        except Exception:
+            sub_changes = list(all_changes)
+        missing = [p for p in req_props if p not in getattr(sub_calc, "results", {})]
+        if sub_changes or missing:
+            # CPUNEP evaluates energy+forces together in C++; fetching both avoids duplicate calls
+            # when get_potential_energy() is followed by get_forces() on the same geometry.
+            is_cpunep = (isinstance(CPUNEP, type) and isinstance(sub_calc, CPUNEP)) or (
+                type(sub_calc).__name__ == "CPUNEP"
+            )
+            eval_props = (
+                ['energy', 'forces']
+                if is_cpunep and ('energy' in req_props or 'forces' in req_props)
+                else req_props
+            )
+            sub_calc.calculate(atoms, eval_props, sub_changes or list(all_changes))
+
     def calculate(
         self,
         atoms: Optional[Atoms] = None,
-        properties: List[str] = ['energy', 'forces'],
+        properties: Optional[List[str]] = None,
         system_changes=all_changes,
     ):
-        """Calculates energy and/or forces gated on requested properties."""
+        """Calculates energy, free_energy, and/or forces gated on requested properties."""
+        if properties is None:
+            properties = ['energy', 'forces']
         super().calculate(atoms, properties, system_changes)
+        calc_atoms = atoms if atoms is not None else self.atoms
+        if calc_atoms is None:
+            raise ValueError("No Atoms object bound to HybridDefectCalculator.")
 
         req_props = [p for p in properties if p in self.implemented_properties]
         if not req_props:
             return
 
+        need_energy = 'energy' in req_props or 'free_energy' in req_props
+        sub_req = []
+        if need_energy:
+            sub_req.append('energy')
+        if 'forces' in req_props:
+            sub_req.append('forces')
+
         if self.calc_base is not None:
-            self.calc_base.calculate(atoms, req_props, system_changes)
-            e_base = float(self.calc_base.results.get('energy', 0.0))
-            f_base = np.asarray(self.calc_base.results.get('forces', np.zeros((len(atoms), 3))), dtype=float)
+            self._eval_subcalc(self.calc_base, calc_atoms, sub_req)
+            e_base = float(self.calc_base.results.get('energy', 0.0)) if need_energy else 0.0
+            f_base = (
+                np.asarray(self.calc_base.results.get('forces', np.zeros((len(calc_atoms), 3))), dtype=float)
+                if 'forces' in req_props
+                else None
+            )
         else:
             e_base = 0.0
-            f_base = np.zeros((len(atoms), 3), dtype=float)
+            f_base = np.zeros((len(calc_atoms), 3), dtype=float) if 'forces' in req_props else None
 
         e_deltas: List[float] = []
         f_deltas: List[np.ndarray] = []
 
         for calc_d in self.calc_deltas:
-            calc_d.calculate(atoms, req_props, system_changes)
-            if 'energy' in req_props:
+            self._eval_subcalc(calc_d, calc_atoms, sub_req)
+            if need_energy:
                 e_deltas.append(float(calc_d.results['energy']))
             if 'forces' in req_props:
                 f_deltas.append(np.asarray(calc_d.results['forces'], dtype=float))
 
-        offset_tot = float(len(atoms) * self.energy_offset_per_atom)
+        offset_tot = float(len(calc_atoms) * self.energy_offset_per_atom)
 
-        if 'energy' in req_props:
+        if need_energy:
             mean_e_delta = float(np.mean(e_deltas))
-            self.results['energy'] = float(e_base + mean_e_delta + offset_tot)
+            total_e = float(e_base + mean_e_delta + offset_tot)
+            if 'energy' in req_props:
+                self.results['energy'] = total_e
+            if 'free_energy' in req_props:
+                self.results['free_energy'] = total_e
             if len(e_deltas) > 1:
                 self.results['energy_std'] = float(np.std(e_deltas))
 
-        if 'forces' in req_props:
+        if 'forces' in req_props and f_base is not None:
             mean_f_delta = np.mean(f_deltas, axis=0)
             self.results['forces'] = f_base + mean_f_delta
             if len(f_deltas) > 1:
@@ -227,7 +274,7 @@ class PairedDefectCalculator:
             def _mean_delta_energy(hcalc: HybridDefectCalculator) -> float:
                 e_deltas = []
                 for calc_d in hcalc.calc_deltas:
-                    calc_d.calculate(atoms, ["energy"], all_changes)
+                    HybridDefectCalculator._eval_subcalc(calc_d, atoms, ["energy"])
                     e_deltas.append(float(calc_d.results["energy"]))
                 mean_d = float(np.mean(e_deltas)) if e_deltas else 0.0
                 return mean_d + float(len(atoms) * hcalc.energy_offset_per_atom)

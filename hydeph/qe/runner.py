@@ -6,6 +6,7 @@ import os
 import json
 import glob
 import time
+import inspect
 import shutil
 import threading
 import logging
@@ -111,6 +112,9 @@ class QERunner:
         occupations_mode: Optional[str] = None,
         constrained_occupations: Optional[Union[List[List[float]], Tuple[List[float], ...]]] = None,
         worker_idx: Optional[int] = None,
+        nspin: Optional[int] = None,
+        n_workers_override: Optional[int] = None,
+        force_rerun: bool = False,
     ) -> Atoms:
         """Runs or reuses a cached single-point QE calculation for `atoms` in `calc_dir`."""
         os.makedirs(calc_dir, exist_ok=True)
@@ -118,14 +122,19 @@ class QERunner:
         pw_out = os.path.join(calc_dir, "pw.out")
         eff_timeout = timeout_s if timeout_s is not None else self.timeout_s
 
-        if os.path.isfile(pw_out):
+        if not force_rerun and os.path.isfile(pw_out):
             try:
                 with open(pw_out, "r", encoding="utf-8", errors="replace") as f:
                     content = f.read()
             except Exception:
                 content = ""
-            if "JOB DONE." in content and "convergence NOT achieved" not in content:
-                if check_pw_in_matches_atoms(pw_in, atoms):
+            if "JOB DONE." in content and "convergence not achieved" not in content.lower():
+                if check_pw_in_matches_atoms(
+                    pw_in,
+                    atoms,
+                    config=self.config,
+                    constrained_occupations=constrained_occupations,
+                ):
                     e_ev, f_ev_a = parse_qe_output(pw_out)
                     if e_ev is not None and f_ev_a is not None and len(f_ev_a) == len(atoms):
                         logger.info(f"      [Cache hit] Reusing converged calculation in {calc_dir}")
@@ -136,7 +145,7 @@ class QERunner:
                         _attach_gap_info(at_labeled, parse_qe_band_gap(pw_out))
                         return at_labeled
                 else:
-                    logger.info(f"      [Cache mismatch] Atomic positions in {pw_in} differ from frame. Recomputing...")
+                    logger.info(f"      [Cache mismatch] Inputs or geometry in {pw_in} differ from frame. Recomputing...")
             else:
                 tmp_dir = os.path.join(calc_dir, "tmp")
                 if os.path.isdir(tmp_dir):
@@ -155,6 +164,7 @@ class QERunner:
             atoms,
             pw_in,
             self.config,
+            nspin=nspin,
             retry=retry,
             occupations_mode=occupations_mode,
             constrained_occupations=constrained_occupations,
@@ -170,7 +180,7 @@ class QERunner:
         )
 
         env = os.environ.copy()
-        omp_threads = str(self._resolve_omp_threads())
+        omp_threads = str(self._resolve_omp_threads(n_workers_override=n_workers_override))
         env.update({
             "OMP_NUM_THREADS": omp_threads,
             "MKL_NUM_THREADS": omp_threads,
@@ -180,7 +190,7 @@ class QERunner:
         })
         if worker_idx is not None and getattr(self.config, "gpu_pinning", False):
             try:
-                from .hpc.slurm_dispatcher import get_pinned_worker_env
+                from ..hpc.slurm_dispatcher import get_pinned_worker_env
                 gpus = getattr(self.config, "slurm_gpus_per_node", 4)
                 env = get_pinned_worker_env(worker_idx, gpus_per_node=gpus, cpus_per_worker=int(omp_threads), base_env=env)
             except Exception as exc:
@@ -204,7 +214,7 @@ class QERunner:
         e_ev, f_ev_a = parse_qe_output(pw_out)
         if e_ev is not None and f_ev_a is not None and len(f_ev_a) == len(atoms):
             try:
-                from .hpc.slurm_dispatcher import mark_frame_done
+                from ..hpc.slurm_dispatcher import mark_frame_done
                 mark_frame_done(calc_dir, {"energy_eV": e_ev})
             except Exception:
                 pass
@@ -286,8 +296,13 @@ class QERunner:
         if not force_rerun and os.path.isfile(pw_out):
             at_rel, e_ev = parse_qe_relaxation_output(pw_out, atoms, require_converged=True)
             if at_rel is not None:
-                matches = check_pw_in_matches_atoms(pw_in, atoms, config=self.config) if os.path.isfile(pw_in) else True
-                if matches or (len(at_rel) == len(atoms) and at_rel.get_chemical_symbols() == atoms.get_chemical_symbols()):
+                matches = check_pw_in_matches_atoms(
+                    pw_in,
+                    atoms,
+                    config=self.config,
+                    constrained_occupations=constrained_occupations,
+                ) if os.path.isfile(pw_in) else True
+                if matches:
                     logger.info(f"      [Cache hit] Reusing converged QE relaxation in {calc_dir}")
                     return at_rel
 
@@ -324,7 +339,7 @@ class QERunner:
         )
 
         env = os.environ.copy()
-        omp_threads = str(self._resolve_omp_threads())
+        omp_threads = str(self._resolve_omp_threads(n_workers_override=1))
         env.update({
             "OMP_NUM_THREADS": omp_threads,
             "MKL_NUM_THREADS": omp_threads,
@@ -492,6 +507,7 @@ class QERunner:
         calc_dir_base: Optional[str] = None,
         constrained_occupations: Optional[Tuple[List[float], List[float]]] = None,
         n_workers: Optional[int] = None,
+        force_resample: bool = False,
     ) -> List[Atoms]:
         """Backward-compatible alias for label_excited_state_frames."""
         return self.label_excited_state_frames(
@@ -500,6 +516,7 @@ class QERunner:
             calc_dir_base=calc_dir_base,
             constrained_occupations=constrained_occupations,
             n_workers=n_workers,
+            force_resample=force_resample,
         )
 
     def label_excited_state_frames(
@@ -509,6 +526,7 @@ class QERunner:
         calc_dir_base: Optional[str] = None,
         constrained_occupations: Optional[Tuple[List[float], List[float]]] = None,
         n_workers: Optional[int] = None,
+        force_resample: bool = False,
     ) -> List[Atoms]:
         """Labels candidate frames with Delta-SCF constrained occupations for the optical excited state."""
         calc_base = calc_dir_base or self.config.workspace_dir
@@ -556,31 +574,32 @@ class QERunner:
                     pass
             chosen_dir = canonical_dir
             is_done = False
-            for cdir in candidate_dirs:
-                if os.path.isdir(cdir):
-                    pw_out = os.path.join(cdir, "pw.out")
-                    pw_in = os.path.join(cdir, "pw.in")
-                    if os.path.isfile(pw_out):
-                        try:
-                            with open(pw_out, "r", encoding="utf-8", errors="replace") as f:
-                                content = f.read()
-                            if (
-                                "JOB DONE." in content
-                                and "convergence NOT achieved" not in content
-                                and check_pw_in_matches_atoms(
-                                    pw_in,
-                                    fr,
-                                    config=self.config,
-                                    constrained_occupations=constrained_occupations,
-                                )
-                            ):
-                                e_ev, f_ev_a = parse_qe_output(pw_out)
-                                if e_ev is not None and f_ev_a is not None and len(f_ev_a) == len(fr):
-                                    chosen_dir = cdir
-                                    is_done = True
-                                    break
-                        except Exception:
-                            pass
+            if not force_resample:
+                for cdir in candidate_dirs:
+                    if os.path.isdir(cdir):
+                        pw_out = os.path.join(cdir, "pw.out")
+                        pw_in = os.path.join(cdir, "pw.in")
+                        if os.path.isfile(pw_out):
+                            try:
+                                with open(pw_out, "r", encoding="utf-8", errors="replace") as f:
+                                    content = f.read()
+                                if (
+                                    "JOB DONE." in content
+                                    and "convergence not achieved" not in content.lower()
+                                    and check_pw_in_matches_atoms(
+                                        pw_in,
+                                        fr,
+                                        config=self.config,
+                                        constrained_occupations=constrained_occupations,
+                                    )
+                                ):
+                                    e_ev, f_ev_a = parse_qe_output(pw_out)
+                                    if e_ev is not None and f_ev_a is not None and len(f_ev_a) == len(fr):
+                                        chosen_dir = cdir
+                                        is_done = True
+                                        break
+                            except Exception:
+                                pass
             frame_entries.append({
                 "index": i,
                 "cand_idx": cand_idx,
@@ -627,6 +646,21 @@ class QERunner:
         state_lock = threading.Lock()
         retry_queue = []
 
+        def _build_label_extra_kwargs(w_idx: int, n_workers_val: int) -> Dict[str, Any]:
+            extra: Dict[str, Any] = {}
+            try:
+                sig_params = inspect.signature(self.label_single_frame).parameters
+            except (TypeError, ValueError):
+                sig_params = {}
+            accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_params.values())
+            if accepts_var_kw or "worker_idx" in sig_params:
+                extra["worker_idx"] = w_idx
+            if accepts_var_kw or "n_workers_override" in sig_params:
+                extra["n_workers_override"] = n_workers_val
+            if force_resample and (accepts_var_kw or "force_rerun" in sig_params):
+                extra["force_rerun"] = True
+            return extra
+
         def _run_single_es(step_num, entry):
             idx = entry["index"]
             fr = entry["atoms"]
@@ -638,13 +672,14 @@ class QERunner:
             worker_id = (step_num - 1) % eff_workers
             logger.info(f"\n    ---> [ES {step_num}/{len(pending)}] Calculating {label} ({stype}) in {os.path.basename(cdir)} (worker {worker_id})...")
             try:
+                extra_kw = _build_label_extra_kwargs(worker_id, eff_workers)
                 at_labeled = self.label_single_frame(
                     fr,
                     cdir,
                     retry=False,
                     occupations_mode="from_input",
                     constrained_occupations=constrained_occupations,
-                    worker_idx=worker_id,
+                    **extra_kw,
                 )
                 _enrich_es_frame(at_labeled, fr, cdir)
                 dt = time.time() - t0
@@ -687,12 +722,14 @@ class QERunner:
                 stype = entry["sample_type"]
                 logger.info(f"    ---> [Retry {retry_num}/{len(retry_queue)}] {label} ({stype}) with conservative mixing (beta=0.2, electron_maxstep=150)...")
                 try:
+                    extra_kw = _build_label_extra_kwargs((retry_num - 1) % eff_workers, 1)
                     at_labeled = self.label_single_frame(
                         fr,
                         cdir,
                         retry=True,
                         occupations_mode="from_input",
                         constrained_occupations=constrained_occupations,
+                        **extra_kw,
                     )
                     _enrich_es_frame(at_labeled, fr, cdir)
                     with state_lock:
@@ -1330,15 +1367,53 @@ if sp_up_m and sp_dw_m:
                 return ss[0]
         return cands[0]
 
+    def _find_super_lumo(chan_b, other_b, n_occ_c, lb_c, gap_o):
+        if n_occ_c is None or lb_c is None or lb_c >= len(chan_b):
+            return None
+        he = chan_b[n_occ_c - 1]
+        gnom = chan_b[lb_c - 1] - he
+        if gnom >= 0.35:
+            return None
+        cands = []
+        for b in range(lb_c + 1, min(len(chan_b), lb_c + 8) + 1):
+            gb = chan_b[b - 1] - he
+            if gb < 0.40:
+                continue
+            if gap_o is not None and gb >= gap_o + 0.50:
+                continue
+            cands.append(b)
+        if not cands:
+            return None
+        if other_b and len(other_b) >= n_occ_c:
+            vb_lo = max(0, n_occ_c - 15)
+            vb_hi = max(vb_lo + 1, n_occ_c - 5)
+            vbs = sorted(abs(chan_b[k] - other_b[k]) for k in range(vb_lo, min(vb_hi, len(chan_b), len(other_b))))
+            med = vbs[len(vbs) // 2] if vbs else 0.01
+            thr = max(0.08, 2.5 * med)
+            ss = [b for b in cands if b <= len(other_b) and abs(chan_b[b - 1] - other_b[b - 1]) >= thr]
+            if ss:
+                return ss[0]
+        return cands[0]
+
     if exp_homo is None and exp_lumo is None:
-        if exp_spin in (None, 2) and gap_d is not None:
-            sd = _find_sub_homo(d_bands, u_bands, hbd, lbd, lu, gap_u)
+        gap_u_0, lu_0 = gap_u, lu
+        gap_d_0, ld_0 = gap_d, ld
+        if exp_spin in (None, 2) and gap_d_0 is not None:
+            sd = _find_sub_homo(d_bands, u_bands, hbd, lbd, lu_0, gap_u_0)
             if sd is not None:
                 hbd, hd, gap_d = sd, d_bands[sd - 1], ld - d_bands[sd - 1]
-        if exp_spin in (None, 1) and gap_u is not None:
-            su = _find_sub_homo(u_bands, d_bands, hbu, lbu, ld, gap_d)
+            else:
+                sup_d = _find_super_lumo(d_bands, u_bands, hbd, lbd, gap_u_0)
+                if sup_d is not None:
+                    lbd, ld, gap_d = sup_d, d_bands[sup_d - 1], d_bands[sup_d - 1] - hd
+        if exp_spin in (None, 1) and gap_u_0 is not None:
+            su = _find_sub_homo(u_bands, d_bands, hbu, lbu, ld_0, gap_d_0)
             if su is not None:
                 hbu, hu, gap_u = su, u_bands[su - 1], lu - u_bands[su - 1]
+            else:
+                sup_u = _find_super_lumo(u_bands, d_bands, hbu, lbu, gap_d_0)
+                if sup_u is not None:
+                    lbu, lu, gap_u = sup_u, u_bands[sup_u - 1], u_bands[sup_u - 1] - hu
 
     if spin_chan is None:
         if gap_d is not None and gap_u is not None:
@@ -1412,7 +1487,7 @@ else:
 
 if not preserve_pos:
     pos_blocks = re.findall(
-        r"(ATOMIC_POSITIONS\s*\([^)]+\)\s*\n(?:\s*[A-Za-z]+\s+[-\d.Ee+]+\s+[-\d.Ee+]+\s+[-\d.Ee+]+[^\n]*\n)+)",
+        r"(ATOMIC_POSITIONS\s*\([^)]+\)\s*\n(?:\s*[A-Za-z0-9_]+\s+[-\d.Ee+]+\s+[-\d.Ee+]+\s+[-\d.Ee+]+[^\n]*\n)+)",
         gs_txt,
     )
     if pos_blocks:
@@ -1904,6 +1979,7 @@ echo "==========================================================================
             nodes = getattr(self.config, "slurm_nodes", 1) or 1
             gpus = getattr(self.config, "slurm_gpus_per_node", 4) or 4
             cpus_per_task = getattr(self.config, "slurm_cpus_per_task", 8) or 8
+            slurm_time = getattr(self.config, "slurm_time", None) or "04:00:00"
             module_block = format_slurm_module_lines(mods)
 
             slurm_content = f"""#!/bin/bash
@@ -1920,7 +1996,7 @@ echo "==========================================================================
 #SBATCH --ntasks-per-node={gpus}
 #SBATCH --cpus-per-task={cpus_per_task}
 #SBATCH --gres=gpu:{gpus}
-#SBATCH --time=04:00:00
+#SBATCH --time={slurm_time}
 #SBATCH --output=hydeph_dft_%j.out
 #SBATCH --error=hydeph_dft_%j.err
 
@@ -1983,8 +2059,11 @@ fi
 TOTAL=${{#DIRS[@]}}
 echo "[+] Total candidate frame directories: $TOTAL"
 
-MAX_CONCURRENT=4
-RUNNING=0
+MAX_CONCURRENT={gpus}
+declare -a GPU_PIDS
+for ((g=0; g<MAX_CONCURRENT; g++)); do
+    GPU_PIDS[$g]=""
+done
 
 for i in "${{!DIRS[@]}}"; do
     DIR="${{DIRS[$i]}}"
@@ -1996,33 +2075,59 @@ for i in "${{!DIRS[@]}}"; do
     fi
 
     # Skip already converged calculations
-    if [ -f "$OUT_FILE" ] && grep -q "JOB DONE." "$OUT_FILE" 2>/dev/null && ! grep -q "convergence NOT achieved" "$OUT_FILE" 2>/dev/null; then
+    if [ -f "$OUT_FILE" ] && grep -q "JOB DONE." "$OUT_FILE" 2>/dev/null && ! grep -qi "convergence NOT achieved" "$OUT_FILE" 2>/dev/null; then
         echo "[SKIP] Frame $((i+1))/$TOTAL ($DIR) is already converged."
         continue
     fi
+
+    # Clean scratch tmp/ before restarting an incomplete run
+    rm -rf "$DIR/tmp"
+    mkdir -p "$DIR/tmp"
 
     # Ensure pseudo directory is accessible from within frame directory
     if [ -n "$PSEUDO_DIR" ] && [ ! -e "$DIR/pseudo" ]; then
         ln -sfn "$PSEUDO_DIR" "$DIR/pseudo"
     fi
 
-    GPU_ID=$(( i % MAX_CONCURRENT ))
-    echo "[RUN]  Frame $((i+1))/$TOTAL ($DIR) on GPU $GPU_ID..."
+    # Acquire a free GPU slot (never oversubscribe two pw.x jobs onto one GPU)
+    GPU_ID=-1
+    while [ "$GPU_ID" -lt 0 ]; do
+        for ((g=0; g<MAX_CONCURRENT; g++)); do
+            pid="${{GPU_PIDS[$g]}}"
+            if [ -z "$pid" ] || ! kill -0 "$pid" 2>/dev/null; then
+                GPU_ID=$g
+                break
+            fi
+        done
+        if [ "$GPU_ID" -lt 0 ]; then
+            sleep 1
+        fi
+    done
 
+    echo "[RUN]  Frame $((i+1))/$TOTAL ($DIR) on GPU $GPU_ID..."
     (
         export CUDA_VISIBLE_DEVICES=$GPU_ID
         cd "$DIR"
         srun --overlap --ntasks=1 --cpus-per-task=$SLURM_CPUS_PER_TASK --cpu-bind=cores $PW_CMD -in pw.in > pw.out 2>&1
     ) &
-
-    RUNNING=$((RUNNING + 1))
-    if [ $RUNNING -ge $MAX_CONCURRENT ]; then
-        wait -n 2>/dev/null || wait
-        RUNNING=$((RUNNING - 1))
-    fi
+    GPU_PIDS[$GPU_ID]=$!
 done
 
 wait
+
+N_FAIL=0
+for DIR in "${{DIRS[@]}}"; do
+    OUT_FILE="$DIR/pw.out"
+    if [ -f "$DIR/pw.in" ]; then
+        if [ ! -f "$OUT_FILE" ] || ! grep -q "JOB DONE." "$OUT_FILE" 2>/dev/null || grep -qi "convergence NOT achieved" "$OUT_FILE" 2>/dev/null; then
+            echo "[WARN] Calculation did not converge cleanly: $DIR"
+            N_FAIL=$((N_FAIL + 1))
+        fi
+    fi
+done
+if [ "$N_FAIL" -gt 0 ]; then
+    echo "[!] Warning: $N_FAIL frame calculation(s) failed or did not converge."
+fi
 echo "=============================================================================="
 echo " All DFT calculations finished at $(date)"
 echo " Resume post-processing on login node with:"
@@ -2271,14 +2376,17 @@ echo "[+] Array Task $SLURM_ARRAY_TASK_ID finished successfully at $(date)"
                         except ValueError:
                             cand_idx = idx
                         frame_id = parts[2] if len(parts) >= 3 else sd
-                        stype = "franck_condon" if "fc" in frame_id else ("rattle" if "rattle" in frame_id else "md")
+                        stype = "franck_condon" if frame_id.startswith("fc_") else ("core_rattle" if "rattle" in frame_id else "foundation_md_fps")
                         at_read.info["candidate_index"] = cand_idx
                         at_read.info["frame_id"] = frame_id
                         at_read.info["sample_type"] = stype
-                        if "fc" in frame_id:
+                        if frame_id.startswith("fc_"):
                             try:
+                                from ..frame_sampler import FrameSampler
                                 fc_num = int(frame_id.split("_")[-1])
-                                at_read.info["lambda"] = float(fc_num) / max(1.0, float(getattr(self.config, "n_fc_frames", 7) - 1))
+                                fc_lams = FrameSampler.compute_fc_lambdas(int(getattr(self.config, "n_fc_frames", 7)))
+                                if 0 <= fc_num < len(fc_lams):
+                                    at_read.info["lambda"] = float(fc_lams[fc_num])
                             except Exception:
                                 pass
                         eff_cand.append(at_read)
@@ -2373,14 +2481,17 @@ echo "[+] Array Task $SLURM_ARRAY_TASK_ID finished successfully at $(date)"
                             except ValueError:
                                 cand_idx = idx
                             frame_id = parts[3] if len(parts) >= 4 else sd
-                            stype = "franck_condon" if "fc" in frame_id else ("rattle" if "rattle" in frame_id else "md")
+                            stype = "franck_condon" if frame_id.startswith("fc_") else ("core_rattle" if "rattle" in frame_id else "foundation_md_fps")
                             at_read.info["candidate_index"] = cand_idx
                             at_read.info["frame_id"] = frame_id
                             at_read.info["sample_type"] = stype
-                            if "fc" in frame_id:
+                            if frame_id.startswith("fc_"):
                                 try:
+                                    from ..frame_sampler import FrameSampler
                                     fc_num = int(frame_id.split("_")[-1])
-                                    at_read.info["lambda"] = float(fc_num) / max(1.0, float(getattr(self.config, "n_fc_frames", 7) - 1))
+                                    fc_lams = FrameSampler.compute_fc_lambdas(int(getattr(self.config, "n_fc_frames", 7)))
+                                    if 0 <= fc_num < len(fc_lams):
+                                        at_read.info["lambda"] = float(fc_lams[fc_num])
                                 except Exception:
                                     pass
                             es_targets.append(at_read)
@@ -2397,12 +2508,17 @@ echo "[+] Array Task $SLURM_ARRAY_TASK_ID finished successfully at $(date)"
                 frame_id = fr.info.get("frame_id") or fr.info.get("label") or f"frame_{cand_idx:02d}"
 
                 cdir_es = os.path.join(dft_es_dir, f"frame_es_{cand_idx:03d}_{frame_id}")
+                pw_in_es = os.path.join(cdir_es, "pw.in")
                 pw_out = os.path.join(cdir_es, "pw.out")
                 if os.path.isfile(pw_out):
                     try:
                         with open(pw_out, "r", encoding="utf-8", errors="replace") as pf:
                             content = pf.read()
-                        if "JOB DONE." in content and "convergence NOT achieved" not in content:
+                        if (
+                            "JOB DONE." in content
+                            and "convergence not achieved" not in content.lower()
+                            and (not os.path.isfile(pw_in_es) or check_pw_in_matches_atoms(pw_in_es, fr, config=self.config))
+                        ):
                             e_ev, f_ev_a = parse_qe_output(pw_out)
                             if e_ev is not None and f_ev_a is not None and len(f_ev_a) == len(fr):
                                 at = fr.copy()
